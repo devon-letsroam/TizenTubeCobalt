@@ -1,0 +1,4 @@
+tizen-build/*.jar
+tizen-build/review-*/
+updates/review/
+player/

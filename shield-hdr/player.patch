@@ -1,0 +1,1787 @@
+diff --git a/.gitignore b/.gitignore
+index 9ec1e44..fb080a6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -7,3 +7,4 @@ native/src/
+ local.properties
+ *.iml
+ .idea/
++.kotlin/
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 079447e..f305fa9 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -1,4 +1,3 @@
+-import java.util.Properties
+ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+ plugins {
+@@ -12,12 +11,11 @@ val abis = (findProperty("hdrtube.abis") as String? ?: "arm64-v8a,armeabi-v7a").
+ android {
+   namespace = "app.hdrtube"
+   compileSdk = 36
+-  ndkVersion = "29.0.14206865"
+
+   buildFeatures { buildConfig = true }
+
+   defaultConfig {
+-    applicationId = "app.hdrtube"
++    applicationId = "app.hdrtube.local4k"
+     minSdk = 24
+     targetSdk = 34
+     versionCode = 1
+@@ -29,47 +27,12 @@ android {
+       .replace("\\", "").replace("\"", "")
+     buildConfigField("String", "OAUTH_CLIENT_ID", "\"${cfg("HDRTUBE_OAUTH_CLIENT_ID")}\"")
+     buildConfigField("String", "OAUTH_CLIENT_SECRET", "\"${cfg("HDRTUBE_OAUTH_CLIENT_SECRET")}\"")
+-    externalNativeBuild {
+-      cmake {
+-        arguments += listOf("-DNATIVE_OUT_DIR=${nativeOut.absolutePath}", "-DANDROID_STL=c++_static")
+-      }
+-    }
+-  }
+-
+-  signingConfigs {
+-    // Committed on purpose so anyone's local build installs over their own
+-    // previous one. Never used for published releases.
+-    create("sideload") {
+-      val props = Properties().apply { rootProject.file("signing/sideload.properties").inputStream().use { load(it) } }
+-      storeFile = rootProject.file("signing/" + props.getProperty("storeFile"))
+-      storePassword = props.getProperty("storePassword")
+-      keyAlias = props.getProperty("keyAlias")
+-      keyPassword = props.getProperty("keyPassword")
+-    }
+-    // Published releases: a private key supplied by CI (repository secrets).
+-    val keystore = System.getenv("HDRTUBE_KEYSTORE")
+-    if (!keystore.isNullOrBlank()) create("release") {
+-      storeFile = file(keystore)
+-      storePassword = System.getenv("HDRTUBE_KEYSTORE_PASSWORD")
+-      keyAlias = System.getenv("HDRTUBE_KEY_ALIAS")
+-      keyPassword = System.getenv("HDRTUBE_KEY_PASSWORD")
+-    }
+   }
+
+   buildTypes {
+     release {
+       isMinifyEnabled = false
+-      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("sideload")
+-    }
+-    debug {
+-      signingConfig = signingConfigs.getByName("sideload")
+-    }
+-  }
+-
+-  externalNativeBuild {
+-    cmake {
+-      path = file("src/main/cpp/CMakeLists.txt")
+-      version = "3.22.1"
++      signingConfig = signingConfigs.getByName("debug")
+     }
+   }
+
+@@ -87,47 +50,9 @@ android {
+   }
+   androidResources { noCompress += "ivf" }
+
+-  sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/hdrhelper/jniLibs"))
+-}
+-
+-// The helper needs the arm64 decoder libraries even when only armeabi-v7a ships.
+-val nativeAbis = if ("armeabi-v7a" in abis && "arm64-v8a" !in abis) abis + "arm64-v8a" else abis
+-
+-// Build dav1d + FFmpeg for each ABI before CMake runs.
+-val buildNativeLibs by tasks.registering(Exec::class) {
+-  val ndk = android.ndkDirectory
+-  val script = rootProject.file("native/build_native.sh")
+-  inputs.file(script)
+-  outputs.dir(nativeOut)
+-  environment("ANDROID_NDK_HOME", ndk.absolutePath)
+-  commandLine("bash", "-c", nativeAbis.joinToString(" && ") { "'${script.absolutePath}' $it '${nativeOut.absolutePath}'" })
+-}
+-tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }
+-  .configureEach { dependsOn(buildNativeLibs) }
+-
+-// 64-bit decoder helper (see cpp/sdproto.h): a static AArch64 executable of
+-// dav1d + ffvp9, shipped in the 32-bit lib folder so 32-bit-userspace devices
+-// such as the Shield TV 2019 can run the decoders as 64-bit code.
+-val helperOut = layout.buildDirectory.dir("generated/hdrhelper/jniLibs/armeabi-v7a")
+-val buildDecoderHelper by tasks.registering(Exec::class) {
+-  dependsOn(buildNativeLibs)
+-  val cpp = file("src/main/cpp")
+-  val prefix = File(nativeOut, "arm64-v8a")
+-  val out = helperOut.get().file("libhdrdec64.so").asFile
+-  inputs.files(fileTree(cpp) { include("softdec.*", "sdproto.h", "hdrdec_helper.c") })
+-  outputs.file(out)
+-  enabled = "armeabi-v7a" in abis
+-  doFirst { out.parentFile.mkdirs() }
+-  val clang = android.ndkDirectory.resolve("toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang")
+-  commandLine(
+-    clang.absolutePath, "-O2", "-static", "-s", "-DSD_NO_REMOTE", "-I${prefix}/include",
+-    "${cpp}/softdec.c", "${cpp}/hdrdec_helper.c",
+-    "${prefix}/lib/libavcodec.a", "${prefix}/lib/libavutil.a", "${prefix}/lib/libdav1d.a", "-lm",
+-    "-o", out.absolutePath,
+-  )
++  // Official release libraries unpacked by build-local.sh.
++  sourceSets["main"].jniLibs.srcDir(File(nativeOut, "lib"))
+ }
+-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }
+-  .configureEach { dependsOn(buildDecoderHelper) }
+
+ kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index a6a0247..439bcb5 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -6,6 +6,8 @@
+     <uses-feature android:name="android.software.leanback" android:required="false" />
+     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
++    <permission android:name="app.hdrtube.local4k.PROBE" android:protectionLevel="signature" />
++
+     <application
+         android:name=".App"
+         android:banner="@drawable/banner"
+@@ -14,6 +16,9 @@
+         android:supportsRtl="true"
+         android:theme="@style/Theme.HdrTube">
+
++        <provider android:name=".yt.HdrProbe" android:authorities="app.hdrtube.local4k.probe"
++            android:exported="true" android:permission="app.hdrtube.local4k.PROBE" />
++
+         <!-- Lets simpleperf profile the decoder from adb shell; grants no debugging access. -->
+         <profileable android:shell="true" />
+
+diff --git a/app/src/main/cpp/fastpresent_jni.cc b/app/src/main/cpp/fastpresent_jni.cc
+new file mode 100644
+index 0000000..6a382b1
+--- /dev/null
++++ b/app/src/main/cpp/fastpresent_jni.cc
+@@ -0,0 +1,42 @@
++#include <android/native_window_jni.h>
++#include "hwpresent.h"
++
++extern "C" {
++JNIEXPORT jint JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwProbe(JNIEnv*, jclass, jint w, jint h) {
++  return hw_probe(w, h);
++}
++
++JNIEXPORT jlong JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwCreate(JNIEnv* env, jclass, jobject surface) {
++  ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
++  if (!win) return 0;
++  void* p = hw_create(win);
++  ANativeWindow_release(win);  // the surface control keeps its own reference
++  return reinterpret_cast<jlong>(p);
++}
++
++JNIEXPORT void JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwSetFrameRate(JNIEnv*, jclass, jlong p, jfloat fps) {
++  hw_set_frame_rate(reinterpret_cast<void*>(p), fps);
++}
++
++JNIEXPORT jint JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwBegin(JNIEnv*, jclass, jlong p, jint w, jint h) {
++  return hw_begin(reinterpret_cast<void*>(p), w, h);
++}
++
++JNIEXPORT jint JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwEnd(JNIEnv* env, jclass, jlong p, jfloatArray md) {
++  float m[12];
++  const float* mp = nullptr;
++  if (md && env->GetArrayLength(md) >= 12) {
++    env->GetFloatArrayRegion(md, 0, 12, m);
++    mp = m;
++  }
++  return hw_end(reinterpret_cast<void*>(p), mp);
++}
++
++JNIEXPORT jstring JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwStats(JNIEnv* env, jclass, jlong p) {
++  return env->NewStringUTF(hw_stats(reinterpret_cast<void*>(p)).c_str());
++}
++
++JNIEXPORT void JNICALL Java_app_hdrtube_decoder_FastPresenter_nHwDestroy(JNIEnv*, jclass, jlong p) {
++  hw_destroy(reinterpret_cast<void*>(p));
++}
++}  // extern "C"
+diff --git a/app/src/main/cpp/hwpresent.cc b/app/src/main/cpp/hwpresent.cc
+index 97462d7..a908f92 100644
+--- a/app/src/main/cpp/hwpresent.cc
++++ b/app/src/main/cpp/hwpresent.cc
+@@ -78,6 +78,7 @@ struct Window {
+   int (*cancelBuffer)(Window*, WindowBuffer*, int);
+ };
+ constexpr int kWindowMagic = ('_' << 24) | ('w' << 16) | ('n' << 8) | 'd';
++constexpr int NATIVE_WINDOW_SET_BUFFER_COUNT = 4;
+ constexpr int NATIVE_WINDOW_SET_SCALING_MODE = 10;
+ constexpr int NATIVE_WINDOW_API_CONNECT = 13;
+ constexpr int NATIVE_WINDOW_API_DISCONNECT = 14;
+@@ -265,6 +266,12 @@ void* hw_create(ANativeWindow* window) {
+     hw_destroy(p);
+     return nullptr;
+   }
++  // Media3 already paces video. Avoid blocking on a second vsync while
++  // SurfaceFlinger holds the previous scanout buffer. Keep the release fences.
++  int interval = (w->setSwapInterval && w->minSwapInterval == 0)
++                     ? w->setSwapInterval(w, 0) : -ENOTSUP;
++  int count = w->perform(w, NATIVE_WINDOW_SET_BUFFER_COUNT, 4);
++  LOGI("window requests: interval 0 result %d, buffer count 4 result %d", interval, count);
+   return p;
+ }
+
+diff --git a/app/src/main/java/app/hdrtube/decoder/FastPresenter.kt b/app/src/main/java/app/hdrtube/decoder/FastPresenter.kt
+new file mode 100644
+index 0000000..4ef821f
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/decoder/FastPresenter.kt
+@@ -0,0 +1,14 @@
++package app.hdrtube.decoder
++
++/** Local surface presenter, independent of the packaged software decoder. */
++object FastPresenter {
++  init { System.loadLibrary("fastpresent") }
++
++  @JvmStatic external fun nHwProbe(width: Int, height: Int): Int
++  @JvmStatic external fun nHwCreate(surface: android.view.Surface): Long
++  @JvmStatic external fun nHwSetFrameRate(presenter: Long, fps: Float)
++  @JvmStatic external fun nHwBegin(presenter: Long, width: Int, height: Int): Int
++  @JvmStatic external fun nHwEnd(presenter: Long, metadata: FloatArray?): Int
++  @JvmStatic external fun nHwStats(presenter: Long): String
++  @JvmStatic external fun nHwDestroy(presenter: Long)
++}
+diff --git a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
+index 936aa70..5d58e69 100644
+--- a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
++++ b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
+@@ -29,6 +29,13 @@ class HdrVideoRenderer(
+   /* maxDroppedFramesToNotify= */ 50,
+ ) {
+   private var decoder: SoftHdrDecoder? = null
++  @Volatile var presentationOffsetUs = 0L
++    private set
++
++  override fun renderOutputBuffer(buffer: VideoDecoderOutputBuffer, presentationTimeUs: Long, format: Format) {
++    presentationOffsetUs = streamOffsetUs
++    super.renderOutputBuffer(buffer, presentationTimeUs, format)
++  }
+
+   /** Frames decoded by the current decoder (for the stats overlay). */
+   val decodedFrames: Long get() = decoder?.decodedFrames ?: 0
+@@ -68,7 +75,7 @@ class HdrVideoRenderer(
+     val d = decoder ?: return true
+     val now = android.os.SystemClock.elapsedRealtime()
+     if (cushionStartMs == 0L) cushionStartMs = now
+-    if (d.queuedOutputCount >= CUSHION_FRAMES || now - cushionStartMs > CUSHION_MAX_WAIT_MS) {
++    if (d.queuedOutputCount >= minOf(CUSHION_FRAMES, config.outputBuffers - 3) || now - cushionStartMs > CUSHION_MAX_WAIT_MS) {
+       cushionReady = true
+     }
+     return cushionReady
+@@ -165,7 +172,10 @@ class HdrVideoRenderer(
+       val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+       b.position(1)
+       val v = IntArray(12) { b.short.toInt() and 0xFFFF }
+-      if (v[8] == 0) return null
++      if (v[8] == 0) {
++        if (v[10] == 0 && v[11] == 0) return null
++        return HdrStaticInfo.DEFAULT.copy(maxCll = v[10].toFloat(), maxFall = v[11].toFloat())
++      }
+       val c = { i: Int -> v[i] / 50000f }
+       return HdrStaticInfo(
+         c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7),
+diff --git a/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt b/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
+index 75304a0..0a7d002 100644
+--- a/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
++++ b/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
+@@ -355,7 +355,7 @@ class SoftHdrDecoder(
+       else -> false
+     }
+     out.fullRange = meta[NativeDecoder.META_FULL_RANGE] != 0 || hints.fullRange
+-    out.hdrInfo = bitstreamHdrInfo() ?: hints.hdrInfo
++    out.hdrInfo = bitstreamHdrInfo(hints.hdrInfo)
+     val start = outputStartTimeUs
+     if (start != C.TIME_UNSET && timeUs < start) {
+       synchronized(lock) { if (generation == flushGeneration) skippedOutputs++ }
+@@ -379,17 +379,22 @@ class SoftHdrDecoder(
+     return true
+   }
+
+-  private fun bitstreamHdrInfo(): HdrStaticInfo? {
++  private fun bitstreamHdrInfo(container: HdrStaticInfo?): HdrStaticInfo? {
+     val m = meta
+-    if (m[NativeDecoder.META_HAS_MDCV] == 0) return null
+-    val c = { i: Int -> m[NativeDecoder.META_MDCV_RX + i] / 50000f }
++    // Mastering display and content light level blocks are independent.
+     val hasCll = m[NativeDecoder.META_HAS_CLL] != 0
++    val cll = m[NativeDecoder.META_MAX_CLL].takeIf { hasCll && it > 0 }?.toFloat() ?: container?.maxCll ?: 0f
++    val fall = m[NativeDecoder.META_MAX_FALL].takeIf { hasCll && it > 0 }?.toFloat() ?: container?.maxFall ?: 0f
++    if (m[NativeDecoder.META_HAS_MDCV] == 0 || m[NativeDecoder.META_MDCV_MAX_LUM] <= 0) {
++      return if (hasCll) container?.copy(maxCll = cll, maxFall = fall) else container
++    }
++    val c = { i: Int -> m[NativeDecoder.META_MDCV_RX + i] / 50000f }
+     return HdrStaticInfo(
+       c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7),
+       maxLuminance = m[NativeDecoder.META_MDCV_MAX_LUM] / 10000f,
+       minLuminance = m[NativeDecoder.META_MDCV_MIN_LUM] / 10000f,
+-      maxCll = if (hasCll) m[NativeDecoder.META_MAX_CLL].toFloat() else 0f,
+-      maxFall = if (hasCll) m[NativeDecoder.META_MAX_FALL].toFloat() else 0f,
++      maxCll = cll,
++      maxFall = fall,
+     )
+   }
+ }
+diff --git a/app/src/main/java/app/hdrtube/render/DetailTexture.kt b/app/src/main/java/app/hdrtube/render/DetailTexture.kt
+new file mode 100644
+index 0000000..de5a546
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/render/DetailTexture.kt
+@@ -0,0 +1,87 @@
++package app.hdrtube.render
++
++import android.graphics.SurfaceTexture
++import android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
++import android.opengl.GLES30
++import android.view.Surface
++import kotlin.math.abs
++import androidx.media3.decoder.VideoDecoderOutputBuffer
++
++/** Match the hardware decoder's surface timestamp to the HDR frame, never just the latest frame. */
++class DetailTexture {
++  var offset: () -> Long = { 0L }
++  private val history = ArrayDeque<VideoDecoderOutputBuffer>()
++  private var aligned = false
++  private var previousStamp = 0L
++  private val stamps = LongArray(16)
++  private val times = LongArray(16)
++  private var next = 0
++  private val texture = IntArray(1)
++  private var input: SurfaceTexture? = null
++  private var surface: Surface? = null
++  private val transform = FloatArray(16)
++  @Volatile var matches = 0L
++    private set
++  @Volatile var samples = 0L
++    private set
++
++  @Synchronized fun record(ptsUs: Long, ns: Long) {
++    stamps[next] = ns
++    times[next] = ptsUs
++    next = (next + 1) % stamps.size
++  }
++
++  fun open(): Surface {
++    GLES30.glGenTextures(1, texture, 0)
++    GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
++    GLES30.glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture[0])
++    val st = SurfaceTexture(texture[0])
++    input = st
++    return Surface(st).also { surface = it }
++  }
++
++  /** Hold a few low-resolution frames while the 4K decoder presents to its texture.
++   * Ownership of the returned buffer transfers to the renderer. */
++  fun pair(buffer: VideoDecoderOutputBuffer): VideoDecoderOutputBuffer? {
++    val st = input ?: return buffer
++    GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
++    st.updateTexImage()
++    val timestamp = st.timestamp
++    aligned = false
++    if (history.isNotEmpty() && abs(history.last().timeUs-buffer.timeUs) > 150000) clear()
++    history.addLast(buffer)
++    while (history.size > 7) history.removeFirst().release()
++    if (timestamp <= 0L || timestamp == previousStamp) return null
++    previousStamp = timestamp
++    samples++
++    val pts = synchronized(this) {
++      val i = stamps.indexOf(timestamp)
++      if (i < 0) return null
++      times[i] + offset()
++    }
++    val match = history.indexOfFirst { abs(it.timeUs - pts) < 8300L }
++    if (match < 0) return null
++    repeat(match) { history.removeFirst().release() }
++    st.getTransformMatrix(transform)
++    matches++
++    aligned = true
++    return history.removeFirst()
++  }
++
++  fun bind(location: Int): Boolean {
++    if (aligned) GLES30.glUniformMatrix4fv(location, 1, false, transform, 0)
++    return aligned
++  }
++
++  private fun clear() {
++    while (history.isNotEmpty()) history.removeFirst().release()
++  }
++
++  fun release() {
++    clear()
++    surface?.release()
++    input?.release()
++    surface = null
++    input = null
++  }
++}
+diff --git a/app/src/main/java/app/hdrtube/render/HdrVideoView.kt b/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
+index 52bc7b8..0d7254d 100644
+--- a/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
++++ b/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
+@@ -21,6 +21,7 @@ import androidx.media3.decoder.VideoDecoderOutputBuffer
+ import androidx.media3.exoplayer.video.VideoDecoderOutputBufferRenderer
+ import app.hdrtube.decoder.HdrFrame
+ import app.hdrtube.decoder.NativeDecoder
++import app.hdrtube.decoder.FastPresenter
+ import app.hdrtube.decoder.HdrStaticInfo
+ import app.hdrtube.decoder.Transfer
+ import java.nio.ByteBuffer
+@@ -84,6 +85,13 @@ class HdrVideoView @JvmOverloads constructor(
+   private val handler = Handler(renderThread.looper)
+   private val pending = AtomicReference<VideoDecoderOutputBuffer?>(null)
+   private var gl: GlState? = null
++  fun openDetail(detail: DetailTexture, callback: (Surface?) -> Unit) {
++    val main = Handler(android.os.Looper.getMainLooper())
++    handler.post {
++      val target = runCatching { gl?.openDetail(detail) }.onFailure { Log.w(TAG, "Detail unavailable", it) }.getOrNull()
++      main.post { callback(target) }
++    }
++  }
+   private var surface: Surface? = null
+
+   @Volatile var status = Status(false, false, false, "-", 0, 0, 0f, null, null, null)
+@@ -103,7 +111,7 @@ class HdrVideoView @JvmOverloads constructor(
+     holder.setFormat(if (useHdr) PixelFormat.RGBA_1010102 else PixelFormat.RGBA_8888)
+     requestedHdr = useHdr
+     val probe = if (preferDirect && useHdr && NativeDecoder.isAvailable) {
+-      runCatching { NativeDecoder.nHwProbe(1920, 1080) }.getOrDefault(0)
++      runCatching { FastPresenter.nHwProbe(1920, 1080) }.getOrDefault(0)
+     } else 0
+     direct = probe and 3 == 3
+     if (preferDirect && useHdr) Log.i(TAG, "direct display path: probe=$probe, using=${direct}")
+@@ -132,8 +140,12 @@ class HdrVideoView @JvmOverloads constructor(
+     if (contentW <= 0 || contentH <= 0 || vw <= 0 || vh <= 0) return
+     // Largest scale-down that still holds the whole video at full resolution.
+     val s = minOf(vw.toFloat() / contentW, vh.toFloat() / contentH)
+-    if (s <= 1.05f) { holder.setSizeFromLayout(); return }
+-    holder.setFixedSize((vw / s).roundToInt() and 1.inv(), (vh / s).roundToInt() and 1.inv())
++    // Android TV commonly lays out apps at 1080p on a 4K HDMI mode.
++    val mode = display?.mode
++    val limit = if (mode == null) 1f else minOf(mode.physicalWidth.toFloat() / vw, mode.physicalHeight.toFloat() / vh)
++    val scale = minOf(1f / s, limit)
++    if (scale in 0.95f..1.05f) { holder.setSizeFromLayout(); return }
++    holder.setFixedSize((vw * scale).roundToInt() and 1.inv(), (vh * scale).roundToInt() and 1.inv())
+   }
+
+   override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+@@ -155,18 +167,22 @@ class HdrVideoView @JvmOverloads constructor(
+   private val drawRunnable = Runnable { drawPending() }
+
+   override fun surfaceCreated(holder: SurfaceHolder) {
+-    val s = holder.surface
++    attachExternal(holder.surface, holder.surfaceFrame.width(), holder.surfaceFrame.height())
++  }
++
++  /** The companion renders into a video layer below Cobalt's controls. */
++  fun attachExternal(s: Surface, bufferWidth: Int, bufferHeight: Int) {
+     surface = s
+     applyFrameRate()
+-    surfaceW = holder.surfaceFrame.width()
+-    surfaceH = holder.surfaceFrame.height()
++    surfaceW = bufferWidth
++    surfaceH = bufferHeight
+     handler.post {
+       releaseGl()
+       if (direct) {
+-        presenter = runCatching { NativeDecoder.nHwCreate(s) }.getOrDefault(0L)
++        presenter = runCatching { FastPresenter.nHwCreate(s) }.getOrDefault(0L)
+         val off = if (presenter != 0L) runCatching { GlState.createOffscreen() }.getOrNull() else null
+         if (off != null) {
+-          if (contentFrameRate > 0f) NativeDecoder.nHwSetFrameRate(presenter, contentFrameRate)
++          if (contentFrameRate > 0f) FastPresenter.nHwSetFrameRate(presenter, contentFrameRate)
+           off.presenter = presenter
+           off.setViewSize(surfaceW, surfaceH)
+           gl = off
+@@ -193,7 +209,7 @@ class HdrVideoView @JvmOverloads constructor(
+   private fun destroyPresenter() {
+     gl?.presenter = 0L
+     if (presenter != 0L) {
+-      NativeDecoder.nHwDestroy(presenter)
++      FastPresenter.nHwDestroy(presenter)
+       presenter = 0L
+     }
+     directActive = false
+@@ -238,7 +254,7 @@ class HdrVideoView @JvmOverloads constructor(
+     val s = surface ?: return
+     if (Build.VERSION.SDK_INT >= 30 && contentFrameRate > 0f && s.isValid) {
+       val fps = contentFrameRate
+-      handler.post { if (presenter != 0L) NativeDecoder.nHwSetFrameRate(presenter, fps) }
++      handler.post { if (presenter != 0L) FastPresenter.nHwSetFrameRate(presenter, fps) }
+       try {
+         s.setFrameRate(contentFrameRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+       } catch (t: Throwable) {
+@@ -260,14 +276,16 @@ class HdrVideoView @JvmOverloads constructor(
+   }
+
+   private fun drawPending() {
+-    val buffer = pending.getAndSet(null) ?: return
++    var buffer = pending.getAndSet(null) ?: return
+     var state = gl ?: surface?.let { GlState.create(it, requestedHdr) }?.also { gl = it }
+     if (state == null) {
+       buffer.release()
+       return
+     }
++    var retained = false
+     try {
+       val t0 = System.nanoTime()
++      buffer = state.pair(buffer) ?: run { retained = true; return }
+       state.viewW = maxOf(1, surfaceW)
+       state.viewH = maxOf(1, surfaceH)
+       if (state.presenter != 0L) {
+@@ -277,7 +295,7 @@ class HdrVideoView @JvmOverloads constructor(
+           state = fallBackToWindowGl() ?: return
+           state.draw(buffer)
+         } else if (state.renderedFrames % 300 == 0L && state.renderedFrames > 0) {
+-          Log.i(TAG, NativeDecoder.nHwStats(presenter))
++          Log.i(TAG, FastPresenter.nHwStats(presenter))
+         }
+       } else {
+         state.draw(buffer)
+@@ -289,7 +307,7 @@ class HdrVideoView @JvmOverloads constructor(
+       Log.e(TAG, "draw failed", t)
+       updateStatus(state, t.message ?: t.toString())
+     } finally {
+-      buffer.release()
++      if (!retained) buffer.release()
+     }
+   }
+
+@@ -326,7 +344,39 @@ class HdrVideoView @JvmOverloads constructor(
+     var presenter = 0L
+     var directDropped = 0L
+     private val mdArray = FloatArray(12)
+-    private val program: Int
++    private var program: Int
++    private var detail: DetailTexture? = null
++    private var transformLocation = -1
++    private var finalProgram = 0
++    private var finalTransform = -1
++    private val baseFbo = IntArray(1)
++    private val baseTex = IntArray(1)
++    fun pair(buffer: VideoDecoderOutputBuffer): VideoDecoderOutputBuffer? = if (detail == null) buffer else detail!!.pair(buffer)
++    fun openDetail(input: DetailTexture): Surface {
++      check(offscreen)
++      finalProgram = buildProgram("310", true, Shaders.COMBINE)
++      finalTransform = GLES30.glGetUniformLocation(finalProgram, "uTransform")
++      GLES30.glUniform1i(GLES30.glGetUniformLocation(finalProgram, "uDetail"), 3)
++      GLES30.glUniform1i(GLES30.glGetUniformLocation(finalProgram, "uBase"), 4)
++      GLES30.glGenFramebuffers(1, baseFbo, 0)
++      GLES30.glGenTextures(1, baseTex, 0)
++      GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
++      GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, baseTex[0])
++      GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA16F, 1280, 720)
++      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
++      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
++      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
++      GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
++      GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, baseFbo[0])
++      GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, baseTex[0], 0)
++      check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE)
++      GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
++      program = buildProgram("310", true)
++      detail = input
++      transformLocation = GLES30.glGetUniformLocation(program, "uTransform")
++      GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uDetail"), 3)
++      return input.open()
++    }
+     private val textures = IntArray(3)
+     private val texSizes = Array(3) { IntArray(2) }
+     var viewW = 1
+@@ -344,7 +394,9 @@ class HdrVideoView @JvmOverloads constructor(
+     private var lastBt2020 = true
+
+     init {
+-      program = buildProgram()
++      program = if (GLES30.glGetString(GLES30.GL_VERSION)?.startsWith("OpenGL ES 3.2") == true)
++        runCatching { buildProgram("310") }.getOrElse { buildProgram("300") }
++      else buildProgram("300")
+       GLES30.glGenTextures(3, textures, 0)
+       for (t in textures) {
+         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t)
+@@ -369,10 +421,11 @@ class HdrVideoView @JvmOverloads constructor(
+       viewH = maxOf(1, h)
+     }
+
+-    private fun buildProgram(): Int {
++    private fun buildProgram(version: String, useDetail: Boolean = false, fragment: String = Shaders.FRAGMENT): Int {
+       fun compile(type: Int, src: String): Int {
+         val s = GLES30.glCreateShader(type)
+-        GLES30.glShaderSource(s, src)
++        val define = if (useDetail) "\n#define DETAIL" else ""
++        GLES30.glShaderSource(s, src.replace("#version 300 es", "#version $version es$define"))
+         GLES30.glCompileShader(s)
+         val ok = IntArray(1)
+         GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
+@@ -381,7 +434,7 @@ class HdrVideoView @JvmOverloads constructor(
+       }
+       val p = GLES30.glCreateProgram()
+       GLES30.glAttachShader(p, compile(GLES30.GL_VERTEX_SHADER, Shaders.VERTEX))
+-      GLES30.glAttachShader(p, compile(GLES30.GL_FRAGMENT_SHADER, Shaders.FRAGMENT))
++      GLES30.glAttachShader(p, compile(GLES30.GL_FRAGMENT_SHADER, fragment))
+       GLES30.glBindAttribLocation(p, 0, "aPos")
+       GLES30.glBindAttribLocation(p, 1, "aTex")
+       GLES30.glLinkProgram(p)
+@@ -482,13 +535,30 @@ class HdrVideoView @JvmOverloads constructor(
+     private fun drawQuadDirect(): Int {
+       val p = presenter
+       if (p == 0L) return -1
+-      val r = NativeDecoder.nHwBegin(p, viewW, viewH)
++      val fusion = detail
++      if (fusion != null) {
++        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, baseFbo[0])
++        GLES30.glViewport(0, 0, frameW, frameH)
++        setupDraw(1f, -1f)
++        if (!fusion.bind(transformLocation)) {
++          GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
++          return NativeDecoder.HW_DROPPED
++        }
++        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
++      }
++      val r = FastPresenter.nHwBegin(p, viewW, viewH)
+       if (r != NativeDecoder.HW_OK) return r
+       val (sx, sy) = letterbox()
+-      GLES30.glClearColor(0f, 0f, 0f, 1f)
+-      GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+-      // Buffer row 0 is the top of the picture, GL's row 0 the bottom: flip.
+-      setupDraw(sx, -sy)
++      if (fusion != null) {
++        GLES30.glUseProgram(finalProgram)
++        fusion.bind(finalTransform)
++      } else {
++        if (sx != 1f || sy != 1f) {
++          GLES30.glClearColor(0f, 0f, 0f, 1f)
++          GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
++        }
++        setupDraw(sx, -sy)
++      }
+       GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+       val md = currentHdrInfo?.let {
+         mdArray[0] = it.redX; mdArray[1] = it.redY; mdArray[2] = it.greenX; mdArray[3] = it.greenY
+@@ -496,7 +566,7 @@ class HdrVideoView @JvmOverloads constructor(
+         mdArray[8] = it.maxLuminance; mdArray[9] = it.minLuminance; mdArray[10] = it.maxCll; mdArray[11] = it.maxFall
+         mdArray
+       }
+-      return NativeDecoder.nHwEnd(p, md)
++      return FastPresenter.nHwEnd(p, md)
+     }
+
+     /** Quad half-extents that letterbox the frame into the view. */
+@@ -568,6 +638,7 @@ class HdrVideoView @JvmOverloads constructor(
+     }
+
+     fun release() {
++      detail?.release()
+       EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+       EGL14.eglDestroySurface(display, eglSurface)
+       EGL14.eglDestroyContext(display, context)
+diff --git a/app/src/main/java/app/hdrtube/render/Shaders.kt b/app/src/main/java/app/hdrtube/render/Shaders.kt
+index b94f52d..dfd85c4 100644
+--- a/app/src/main/java/app/hdrtube/render/Shaders.kt
++++ b/app/src/main/java/app/hdrtube/render/Shaders.kt
+@@ -19,9 +19,34 @@ void main() {
+   gl_Position = vec4(aPos, 0.0, 1.0);
+   vTex = aTex;
+ }
++"""
++
++  // The small pass stores PQ RGB and its corresponding SDR luminance.
++  // At display resolution only sample the detail texture and this reference.
++  const val COMBINE = """#version 300 es
++#extension GL_OES_EGL_image_external_essl3 : require
++precision highp float;
++uniform highp samplerExternalOES uDetail;
++uniform highp sampler2D uBase;
++uniform mat4 uTransform;
++in vec2 vTex;
++out vec4 outColor;
++void main() {
++  vec2 st = (uTransform * vec4(vTex, 0., 1.)).xy;
++  vec4 base = texture(uBase, vTex);
++  float y = dot(texture(uDetail, st).rgb, vec3(.2126,.7152,.0722));
++  float diff = clamp((y-base.a)*.32, -.055, .055);
++  float weight = clamp(min(base.g*14., (.78-base.g)*5.), 0., 1.);
++  outColor = vec4(clamp(base.rgb+weight*diff,0.,1.),1.);
++}
+ """
+
+   const val FRAGMENT = """#version 300 es
++#ifdef DETAIL
++#extension GL_OES_EGL_image_external_essl3 : require
++uniform highp samplerExternalOES uDetail;
++uniform highp mat4 uTransform;
++#endif
+ precision highp float;
+ precision highp int;
+ precision highp usampler2D;
+@@ -48,6 +73,16 @@ float fetchLuma(vec2 tc) {
+
+ vec2 fetchChroma(vec2 tc) {
+   vec2 pos = tc * uChromaSize - 0.5;
++#if __VERSION__ >= 310
++  // Integer textures cannot use linear filtering. Gather each plane's
++  // four neighbours in one instruction and interpolate in float.
++  vec2 coord = (clamp(pos, vec2(0.0), uChromaSize - 1.0) + 0.5) / vec2(textureSize(uU, 0));
++  vec4 u = vec4(textureGather(uU, coord));
++  vec4 v = vec4(textureGather(uV, coord));
++  vec2 f = fract(clamp(pos, vec2(0.0), uChromaSize - 1.0));
++  vec4 w = vec4(1.0-f.x, f.x, f.x, 1.0-f.x) * vec4(f.y, f.y, 1.0-f.y, 1.0-f.y);
++  return vec2(dot(u, w), dot(v, w));
++#else
+   vec2 f = fract(pos);
+   ivec2 p0 = ivec2(floor(pos));
+   ivec2 maxP = ivec2(uChromaSize) - 1;
+@@ -60,6 +95,7 @@ vec2 fetchChroma(vec2 tc) {
+   vec2 tc2 = vec2(float(texelFetch(uU, c, 0).r), float(texelFetch(uV, c, 0).r));
+   vec2 td = vec2(float(texelFetch(uU, d, 0).r), float(texelFetch(uV, d, 0).r));
+   return mix(mix(ta, tb, f.x), mix(tc2, td, f.x), f.y);
++#endif
+ }
+
+ // SMPTE ST 2084
+@@ -129,6 +165,14 @@ void main() {
+
+   if (uHdrOutput == 1) {
+     if (uTransfer == 1) {
++#ifdef DETAIL
++      vec2 st = (uTransform * vec4(vTex,0.,1.)).xy;
++      vec2 d = .25 / uLumaSize;
++      vec3 average = .25 * (texture(uDetail,st+d).rgb+texture(uDetail,st-d).rgb+
++                            texture(uDetail,st+vec2(d.x,-d.y)).rgb+texture(uDetail,st+vec2(-d.x,d.y)).rgb);
++      outColor = vec4(rgb, dot(average, vec3(.2126,.7152,.0722)));
++      return;
++#endif
+       outColor = vec4(rgb, 1.0);
+     } else if (uTransfer == 2) {
+       outColor = vec4(linearToPq(hlgToNits(rgb) / 10000.0), 1.0);
+diff --git a/app/src/main/java/app/hdrtube/ui/PlayerActivity.kt b/app/src/main/java/app/hdrtube/ui/PlayerActivity.kt
+index 2f3d49f..52e889e 100644
+--- a/app/src/main/java/app/hdrtube/ui/PlayerActivity.kt
++++ b/app/src/main/java/app/hdrtube/ui/PlayerActivity.kt
+@@ -51,6 +51,8 @@ import app.hdrtube.yt.AdaptiveFormat
+ import app.hdrtube.yt.DashManifest
+ import app.hdrtube.yt.VideoDetails
+ import app.hdrtube.yt.YouTube
++import app.hdrtube.yt.HdrProbe
++import app.hdrtube.yt.LiveHdr
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+@@ -75,6 +77,7 @@ class PlayerActivity : ComponentActivity() {
+
+   private var player: ExoPlayer? = null
+   private var hdrRenderer: HdrVideoRenderer? = null
++  private var liveHdr: LiveHdr? = null
+   private var details: VideoDetails? = null
+   private var selection: Selection? = null
+   private var droppedFrames = 0L
+@@ -84,6 +87,7 @@ class PlayerActivity : ComponentActivity() {
+   private var skipWatchdogWindow = true
+   /** Consecutive 5 s windows with too many drops; two in a row means sustained. */
+   private var badWindows = 0
++  private var ceiling = 1080
+   private var maxAllowedHeight = Int.MAX_VALUE
+   private val ui = Handler(Looper.getMainLooper())
+
+@@ -131,7 +135,9 @@ class PlayerActivity : ComponentActivity() {
+     message.visibility = View.VISIBLE
+     lifecycleScope.launch {
+       try {
+-        val d = withContext(Dispatchers.IO) { YouTube.details(videoId) }
++        val result = withContext(Dispatchers.IO) { HdrProbe.resolve(videoId, prefs) }
++        val d = result.video
++        liveHdr = result.live
+         details = d
+         start(d)
+       } catch (e: Exception) {
+@@ -142,13 +148,17 @@ class PlayerActivity : ComponentActivity() {
+
+   private fun start(d: VideoDetails) {
+     val live = d.isLive && d.hlsManifestUrl != null
+-    val sel = if (live) null else StreamSelector.select(d, prefs.maxHeight, prefs.effectiveCodec)
++    ceiling = prefs.maxHeight.takeIf { it > 0 } ?: when {
++      d.hdrVideo.any { it.height > 1080 && it.fps in 1..30 } -> 2160
++      else -> 1080
++    }
++    val sel = if (live) null else StreamSelector.select(d, ceiling, prefs.effectiveCodec)
+     if (!live && sel == null) {
+       showError("No playable formats found for this video.")
+       return
+     }
+     selection = sel
+-    val hdr = sel?.hdr == true
++    val hdr = sel?.hdr == true || liveHdr != null
+     message.visibility = View.GONE
+
+     if (hdr) {
+@@ -156,8 +166,8 @@ class PlayerActivity : ComponentActivity() {
+       hdrView.configureFor(wantHdr = true)
+       hdrView.visibility = View.VISIBLE
+       sdrView.visibility = View.GONE
+-      hdrView.contentFrameRate = sel!!.video.last().fps.toFloat()
+-      hdrView.setContentSize(sel.video.last().width, sel.video.last().height)
++      hdrView.contentFrameRate = liveHdr?.fps ?: sel!!.video.last().fps.toFloat()
++      hdrView.setContentSize(liveHdr?.width ?: sel!!.video.last().width, liveHdr?.height ?: sel!!.video.last().height)
+       if (Build.VERSION.SDK_INT >= 26) window.colorMode = ActivityInfo.COLOR_MODE_HDR
+     } else {
+       hdrView.visibility = View.GONE
+@@ -165,7 +175,10 @@ class PlayerActivity : ComponentActivity() {
+     }
+
+     val threads = prefs.threads.takeIf { it > 0 } ?: Runtime.getRuntime().availableProcessors()
++    val highRes = hdr && (liveHdr?.height ?: sel!!.video.last().height) > 1080
+     val config = DecoderConfig(
++      // A held 2160p YUV420 frame costs 24 MiB before GPU upload.
++      outputBuffers = if (highRes) 10 else 16,
+       threads = threads,
+       vp9Threads = (2 * threads).coerceIn(4, 8),
+       av1MaxFrameDelay = threads.coerceIn(1, 8),
+@@ -197,8 +210,9 @@ class PlayerActivity : ComponentActivity() {
+     // between the two, the player downloads a minute of video in one burst,
+     // and that burst competes with the software decoder for the CPU: on a
+     // Shield TV, a refill during a heavy scene was enough to drop frames.
++    val bufferMs = if (highRes) 15_000 else 45_000
+     val loadControl = DefaultLoadControl.Builder()
+-      .setBufferDurationsMs(45_000, 45_000, 2_000, 4_000)
++      .setBufferDurationsMs(bufferMs, bufferMs, 2_000, 4_000)
+       .build()
+     val bandwidth = DefaultBandwidthMeter.Builder(this)
+       .setInitialBitrateEstimate(40_000_000)
+@@ -212,6 +226,10 @@ class PlayerActivity : ComponentActivity() {
+     if (hdr) p.setVideoSurfaceView(hdrView) else p.setVideoSurfaceView(sdrView)
+
+     p.addListener(object : Player.Listener {
++      override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
++        if (hdr && size.width > 0 && size.height > 0) hdrView.setContentSize(size.width, size.height)
++      }
++
+       override fun onPlayerError(error: PlaybackException) {
+         showError("Playback error: ${error.errorCodeName}\n${error.cause?.message ?: error.message}")
+       }
+@@ -222,9 +240,14 @@ class PlayerActivity : ComponentActivity() {
+       }
+     })
+
++    if (highRes) {
++      // The Android TV UI reports 1080p even on a 2160p HDMI mode.
++      p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
++        .setViewportSize(Int.MAX_VALUE, Int.MAX_VALUE, false).build()
++    }
+     val dsf = OkHttpDataSource.Factory(Http.client)
+     val source: MediaSource = if (live) {
+-      HlsMediaSource.Factory(dsf).createMediaSource(MediaItem.fromUri(d.hlsManifestUrl!!))
++      liveHdr?.source(dsf) ?: HlsMediaSource.Factory(dsf).createMediaSource(MediaItem.fromUri(d.hlsManifestUrl!!))
+     } else {
+       val mpd = DashManifest.build(sel!!.video, listOfNotNull(sel.audio), d.durationSec)
+       val manifest = DashManifestParser().parse(Uri.parse("https://www.youtube.com/"), ByteArrayInputStream(mpd.toByteArray()))
+@@ -234,12 +257,14 @@ class PlayerActivity : ComponentActivity() {
+           .setMimeType("application/dash+xml").build(),
+       )
+     }
+-    p.setMediaSource(source)
++    val resumeMs = intent.getLongExtra("positionMs", 0L)
++    if (!live && resumeMs in 1 until d.durationSec * 1000) p.setMediaSource(source, resumeMs)
++    else p.setMediaSource(source)
+     p.prepare()
+     p.playWhenReady = true
+     ui.post(statsTick)
+     ui.postDelayed(watchdog, 8_000)
+-    if (hdr) ui.post(pacer)
++    if (hdr && !live) ui.post(pacer)
+   }
+
+   // Elastic pacing. In a heavy scene the software decoder can run a few per
+@@ -261,7 +286,7 @@ class PlayerActivity : ComponentActivity() {
+         val now = android.os.SystemClock.elapsedRealtime()
+         val target = when {
+           lagMs > 15 || ahead <= 1 -> minOf(paceLevel + 1, PACES.lastIndex)
+-          ahead >= 8 && lagMs < 0 -> maxOf(paceLevel - 1, 0)
++          ahead >= (if ((p.videoFormat?.height ?: 0) > 1080) 5 else 8) && lagMs < 0 -> maxOf(paceLevel - 1, 0)
+           else -> paceLevel
+         }
+         // React quickly when falling behind, return to normal speed slowly.
+@@ -309,7 +334,7 @@ class PlayerActivity : ComponentActivity() {
+       lastWallMs = wallMs
+       if (sel != null && sel.hdr && prefs.autoDowngrade && counters != null && p.isPlaying) {
+         val rendered = counters.renderedOutputBufferCount.toLong()
+-        val dRendered = rendered - renderedAtLastCheck
++        val dRendered = if (rendered < renderedAtLastCheck) rendered else rendered - renderedAtLastCheck
+         val dDropped = droppedFrames - droppedAtLastCheck
+         val total = dRendered + dDropped
+         val dropPct = if (total > 0) dDropped * 100 / total else 0
+@@ -317,7 +342,9 @@ class PlayerActivity : ComponentActivity() {
+         droppedAtLastCheck = droppedFrames
+         android.util.Log.i("HDRTube", String.format(Locale.US, "window: %d rendered, %d dropped, cpu %.0f%%, pace %d%%, %dp",
+           dRendered, dDropped, cpuFrac * 100, (PACES[paceLevel] * 100).toInt(), p.videoFormat?.height ?: 0))
+-        if (skipWatchdogWindow) {
++        if ((p.videoFormat?.height ?: 0) > 1080 && total > 30 && dropPct > 15) {
++          downgrade(sel.video)
++        } else if (skipWatchdogWindow) {
+           skipWatchdogWindow = false
+         } else if (total > 60 && (dropPct > 25 || (dropPct > 12 && ++badWindows >= 2))) {
+           badWindows = 0
+@@ -356,7 +383,7 @@ class PlayerActivity : ComponentActivity() {
+     skipWatchdogWindow = true
+     resetPace()
+     p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+-      .setMaxVideoSize(Int.MAX_VALUE, if (maxAllowedHeight == Int.MAX_VALUE) prefs.maxHeight else next.height)
++      .setMaxVideoSize(Int.MAX_VALUE, if (maxAllowedHeight == Int.MAX_VALUE) ceiling else next.height)
+       .build()
+     android.util.Log.i("HDRTube", String.format(java.util.Locale.US,
+       "auto-upgrade %dp -> %dp (CPU %.0f%%, predicted %.0f%%)", current.height, next.height, cpuFrac * 100, predicted * 100))
+@@ -371,6 +398,8 @@ class PlayerActivity : ComponentActivity() {
+     upgradeBackoffMs = if (lastUpgradeAt > 0 && now - lastUpgradeAt < 60_000) minOf(upgradeBackoffMs * 2, 600_000L) else 20_000L
+     lastDowngradeAt = now
+     maxAllowedHeight = lower.height
++    renderedAtLastCheck = 0
++    badWindows = 0
+     skipWatchdogWindow = true
+     resetPace()
+     p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+@@ -406,8 +435,8 @@ class PlayerActivity : ComponentActivity() {
+       sb.append(String.format(Locale.US, "Rendered %d, dropped %d (max run %d), skipped %d\n",
+         c.renderedOutputBufferCount, c.droppedBufferCount, c.maxConsecutiveDroppedBufferCount, c.skippedOutputBufferCount))
+     }
+-    if (selection?.hdr == true) {
+-      sb.append("Output: ").append(s.surfaceFormat)
++    if (selection?.hdr == true || liveHdr != null) {
++      sb.append("Output: ").append(hdrView.holder.surfaceFrame.toShortString()).append(" ").append(s.surfaceFormat)
+         .append(if (s.hdrSurface) "  [HDR10 signalled]" else "  [tone-mapped SDR]").append('\n')
+       sb.append("Content transfer: ").append(s.transfer ?: "-")
+       s.hdrInfo?.let { sb.append(String.format(Locale.US, "  mastering %.0f nits, MaxCLL %.0f", it.maxLuminance, it.maxCll)) }
+@@ -423,8 +452,8 @@ class PlayerActivity : ComponentActivity() {
+     }
+     sb.append(String.format(Locale.US, "Buffer %.1fs  Max height %s\n",
+       (p.bufferedPosition - p.currentPosition) / 1000.0,
+-      if (maxAllowedHeight == Int.MAX_VALUE) "${prefs.maxHeight}p" else "${maxAllowedHeight}p (auto)"))
+-    sb.append(selection?.reason ?: "live (HLS)")
++      if (maxAllowedHeight == Int.MAX_VALUE) "${ceiling}p" else "${maxAllowedHeight}p (auto)"))
++    sb.append(selection?.reason ?: liveHdr?.reason ?: "live (HLS)")
+     return sb.toString()
+   }
+
+diff --git a/app/src/main/java/app/hdrtube/ui/SettingsActivity.kt b/app/src/main/java/app/hdrtube/ui/SettingsActivity.kt
+index ec8b768..ab57c71 100644
+--- a/app/src/main/java/app/hdrtube/ui/SettingsActivity.kt
++++ b/app/src/main/java/app/hdrtube/ui/SettingsActivity.kt
+@@ -33,11 +33,15 @@ class SettingsActivity : ComponentActivity() {
+     list.removeAllViews()
+     list.addView(TextView(this).apply { text = "Settings"; textSize = 26f; setTextColor(Color.WHITE) })
+     val cores = Runtime.getRuntime().availableProcessors()
+-    row("Maximum HDR resolution", "${prefs.maxHeight}p",
+-      "1080p is the realistic ceiling for software decoding on a Shield. Higher settings will usually stutter; the player steps down automatically if it cannot keep up.") {
+-      val opts = listOf(720, 1080, 1440, 2160)
++    row("Maximum HDR resolution", if (prefs.maxHeight == 0) "Auto (up to 4K)" else "${prefs.maxHeight}p",
++      "Auto tries 4K for movies up to 30 fps and uses 1080p at higher frame rates. Demanding scenes may step down. Manual 2160p is experimental.") {
++      val opts = listOf(0, 720, 1080, 1440, 2160)
+       prefs.maxHeight = opts[(opts.indexOf(prefs.maxHeight) + 1) % opts.size]
+     }
++    row("TizenTube experimental 4K detail", if (prefs.experimentalDetail) "On" else "Off",
++      "Combines 4K SDR with 720p HDR on supported recordings above 30 fps. May drop frames. Leave off for full-resolution HDR.") {
++      prefs.experimentalDetail = !prefs.experimentalDetail
++    }
+     row("Codec",
+       if (prefs.codec == CodecPreference.AUTO)
+         "Automatic: ${if (prefs.effectiveCodec == CodecPreference.VP9_FIRST) "VP9" else "AV1"} on this device"
+diff --git a/app/src/main/java/app/hdrtube/util/Prefs.kt b/app/src/main/java/app/hdrtube/util/Prefs.kt
+index 2ec0fcc..c4ae31c 100644
+--- a/app/src/main/java/app/hdrtube/util/Prefs.kt
++++ b/app/src/main/java/app/hdrtube/util/Prefs.kt
+@@ -16,9 +16,9 @@ enum class CodecPreference(val label: String) {
+ class Prefs(context: Context) {
+   private val sp: SharedPreferences = context.getSharedPreferences("hdrtube", Context.MODE_PRIVATE)
+
+-  /** Highest HDR resolution to request. 1080p is what the Shield's CPU sustains. */
++  /** Zero selects a ceiling from the source frame rate. */
+   var maxHeight: Int
+-    get() = sp.getInt("maxHeight", 1080)
++    get() = sp.getInt("maxHeight", 0)
+     set(v) = sp.edit().putInt("maxHeight", v).apply()
+
+   // New key: earlier builds could store an automatically chosen codec here.
+@@ -41,6 +41,10 @@ class Prefs(context: Context) {
+     get() = sp.getInt("threads", 0)
+     set(v) = sp.edit().putInt("threads", v).apply()
+
++  var experimentalDetail: Boolean
++    get() = sp.getBoolean("experimentalDetail", false)
++    set(v) = sp.edit().putBoolean("experimentalDetail", v).apply()
++
+   var filmGrain: Boolean
+     get() = sp.getBoolean("filmGrain", true)
+     set(v) = sp.edit().putBoolean("filmGrain", v).apply()
+diff --git a/app/src/main/java/app/hdrtube/yt/DetailTrack.kt b/app/src/main/java/app/hdrtube/yt/DetailTrack.kt
+new file mode 100644
+index 0000000..056e93a
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/DetailTrack.kt
+@@ -0,0 +1,141 @@
++package app.hdrtube.yt
++
++import android.content.Context
++import android.net.Uri
++import android.os.SystemClock
++import android.util.Log
++import android.view.Surface
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.PlaybackException
++import androidx.media3.common.Player
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.okhttp.OkHttpDataSource
++import androidx.media3.exoplayer.DefaultLoadControl
++import androidx.media3.exoplayer.DefaultRenderersFactory
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.media3.exoplayer.dash.DashMediaSource
++import androidx.media3.exoplayer.dash.manifest.DashManifestParser
++import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
++import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
++import app.hdrtube.net.Http
++import kotlin.math.abs
++
++/**
++ * Optional hardware-only SDR detail source. The HDR player owns the timeline.
++ * All public methods run on main. onTime runs on the playback thread just before
++ * queueing each frame, so the compositor can reject stale or unmatched textures.
++ * The caller owns the Surface and must keep it alive until release returns.
++ */
++@UnstableApi
++class DetailTrack(
++  context: Context,
++  details: VideoDetails,
++  surface: Surface,
++  onTime: (ptsUs: Long, releaseNs: Long) -> Unit,
++  private val onFailure: () -> Unit,
++) {
++  companion object {
++    private fun choose(details: VideoDetails): AdaptiveFormat? {
++      if (details.isLive) return null
++      return details.sdrVideo.filter { f ->
++        f.width == 3840 && f.height == 2160 && f.fps in 1..60 &&
++          (f.codecs == "vp9" || f.codecs.startsWith("vp09.00.")) &&
++          details.hdrVideo.any { it.fps == f.fps && it.width * 9 == it.height * 16 }
++      }.maxWithOrNull(compareBy<AdaptiveFormat> { it.fps }.thenBy { it.bitrate })
++    }
++
++    fun supported(details: VideoDetails): Boolean = choose(details) != null
++  }
++
++  private val player: ExoPlayer
++  @Volatile private var stopped = false
++  @Volatile private var lastFrameAt = 0L
++  private var lastTarget = 0L
++  private var lastTick = -1L
++  private var lastRate = 0f
++  private var lastSeek = -1L
++  private var playingSince = -1L
++
++  init {
++    require(surface.isValid)
++    val track = requireNotNull(choose(details)) { "No matching 4K SDR VP9 track" }
++    val uri = Uri.parse("https://www.youtube.com/watch?v=${details.id}")
++    val mpd = DashManifest.build(listOf(track), emptyList(), details.durationSec)
++    val manifest = DashManifestParser().parse(uri, mpd.byteInputStream())
++    val source = DashMediaSource.Factory(OkHttpDataSource.Factory(Http.client)).createMediaSource(
++      manifest, MediaItem.Builder().setUri(uri).setMimeType("application/dash+xml").build())
++    // Never contend with the HDR decoder for CPU by falling back to software.
++    val factory = DefaultRenderersFactory(context).setMediaCodecSelector { mime, secure, tunneling ->
++      MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling).filter { it.hardwareAccelerated }
++    }
++    val selector = DefaultTrackSelector(context).apply {
++      parameters = buildUponParameters()
++        .setViewportSize(Int.MAX_VALUE, Int.MAX_VALUE, false)
++        .setExceedRendererCapabilitiesIfNecessary(false)
++        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
++        .build()
++    }
++    val load = DefaultLoadControl.Builder().setBufferDurationsMs(4000, 6000, 150, 350).build()
++    player = ExoPlayer.Builder(context, factory).setTrackSelector(selector).setLoadControl(load).build()
++    try {
++      player.volume = 0f
++      player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
++      player.setVideoSurface(surface)
++      player.setVideoFrameMetadataListener { ptsUs, ns, _, _ ->
++        if (!stopped) {
++          lastFrameAt = SystemClock.elapsedRealtime()
++          onTime(ptsUs, ns)
++        }
++      }
++      player.addListener(object : Player.Listener {
++        override fun onPlayerError(error: PlaybackException) = fail(error.errorCodeName)
++      })
++      player.setMediaSource(source)
++    } catch (e: Exception) {
++      release()
++      throw e
++    }
++  }
++
++  private fun fail(reason: String) {
++    if (stopped) return
++    Log.w("ShieldHDR", "Disabling SDR detail: $reason")
++    release()
++    onFailure()
++  }
++
++  fun sync(positionMs: Long, playing: Boolean, speed: Float) {
++    if (stopped) return
++    val target = positionMs.coerceAtLeast(0)
++    val rate = speed.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.25f, 4f) ?: 1f
++    val now = SystemClock.elapsedRealtime()
++    val first = lastTick < 0
++    val jumped = !first && abs(target - lastTarget - ((now - lastTick) * lastRate).toLong()) > 500
++    val drift = target - player.currentPosition
++    val ready = player.playbackState == Player.STATE_READY
++    if (!playing || playingSince < 0 || jumped) playingSince = now
++    if (playing && now - maxOf(lastFrameAt, playingSince) > 6000) return fail("No hardware frames")
++    var adjusted = rate
++    if (first || jumped || (ready && now - lastSeek > 2500 && abs(drift) > (if (playing) 400 else 25))) {
++      // During HDR preroll the target is stationary. Queue the first frame now
++      // and let both decoders start together when the host clock advances.
++      player.seekTo(target)
++      lastSeek = now
++    } else if (playing && ready && abs(drift) > 3) {
++      adjusted = (rate + (drift / 450f).coerceIn(-0.14f, 0.14f)).coerceIn(0.25f, 4f)
++    }
++    if (abs(player.playbackParameters.speed - adjusted) > 0.002f) player.setPlaybackSpeed(adjusted)
++    if (first) player.prepare()
++    if (player.playWhenReady != playing) player.playWhenReady = playing
++    lastTarget = target
++    lastTick = now
++    lastRate = if (playing) rate else 0f
++  }
++
++  fun release() {
++    if (stopped) return
++    stopped = true
++    player.release()
++  }
++}
+diff --git a/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
+new file mode 100644
+index 0000000..36b92cb
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
+@@ -0,0 +1,257 @@
++package app.hdrtube.yt
++
++import android.content.Context
++import android.net.Uri
++import android.os.SystemClock
++import android.util.Log
++import android.view.Surface
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.PlaybackException
++import androidx.media3.common.Player
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.okhttp.OkHttpDataSource
++import androidx.media3.exoplayer.DefaultLoadControl
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.media3.exoplayer.Renderer
++import androidx.media3.exoplayer.RenderersFactory
++import androidx.media3.exoplayer.dash.DashMediaSource
++import androidx.media3.exoplayer.dash.manifest.DashManifestParser
++import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
++import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
++import app.hdrtube.decoder.DecoderConfig
++import app.hdrtube.decoder.DecoderHelper
++import app.hdrtube.decoder.HdrVideoRenderer
++import app.hdrtube.decoder.Transfer
++import app.hdrtube.net.Http
++import app.hdrtube.player.StreamSelector
++import app.hdrtube.render.HdrVideoView
++import app.hdrtube.render.DetailTexture
++import app.hdrtube.util.Prefs
++import kotlin.math.abs
++import kotlin.math.roundToInt
++
++/** Video-only follower for Cobalt. The host owns audio, controls, clock and Surface. */
++@UnstableApi
++class EmbeddedPlayer(
++  context: Context,
++  result: HdrProbe.Result,
++  surface: Surface,
++  width: Int,
++  height: Int,
++  private val onFailure: () -> Unit,
++) {
++  private val live = result.video.isLive
++  private val view: HdrVideoView
++  private val player: ExoPlayer
++  private var released = false
++  private var failed = false
++  private var lastSync = -1L
++  private var lastTarget = 0L
++  private var lastRate = 0f
++  private var lastSeek = -1L
++  private var drift = 0L
++  private var lastProgress = 0L
++  private var frames = 0L
++  private val fusion = Prefs(context).experimentalDetail && width == 3840 && height == 2160 && !live &&
++    result.video.hdrVideo.any { it.fps > 30 && it.height == 720 && it.transfer == 16 } &&
++    DetailTrack.supported(result.video)
++  private val detail = if (fusion) DetailTexture() else null
++  private var track: DetailTrack? = null
++  private var qualified = false
++  private var sampleStart = 0L
++  private var sampleFrames = 0L
++  private var waitForClock = false
++  private var badSince = 0L
++  private var visibleAt = 0L
++  private var slowWindows = 0
++
++  init {
++    require(surface.isValid && width > 0 && height > 0)
++    require(width == 3840 && height == 2160)
++    val prefs = Prefs(context)
++    val details = result.video
++    val dsf = OkHttpDataSource.Factory(Http.client)
++    val fps: Float
++    val highRes: Boolean
++    val source = if (live) {
++      val hls = requireNotNull(result.live) { "No live HDR stream" }
++      fps = hls.fps
++      highRes = minOf(hls.height, height) > 1080
++      hls.source(dsf)
++    } else {
++      val ceiling = prefs.maxHeight.takeIf { it > 0 } ?: 2160
++      val eligible = details.hdrVideo.filter {
++        if (fusion) it.width == 1280 && it.height == 720 && it.transfer == 16 && it.fps > 30
++        else it.width in 1..width && it.height == minOf(height, ceiling)
++      }
++      val sel = requireNotNull(StreamSelector.select(details.copy(formats = eligible), height, prefs.effectiveCodec))
++      require(sel.hdr)
++      fps = sel.video.last().fps.toFloat()
++      highRes = sel.video.last().height > 1080
++      val mpd = DashManifest.build(sel.video, emptyList(), details.durationSec)
++      val uri = Uri.parse("https://www.youtube.com/watch?v=${details.id}")
++      val manifest = DashManifestParser().parse(uri, mpd.byteInputStream())
++      DashMediaSource.Factory(dsf).createMediaSource(manifest,
++        MediaItem.Builder().setUri(uri).setMimeType("application/dash+xml").build())
++    }
++    val threads = prefs.threads.takeIf { it > 0 } ?: Runtime.getRuntime().availableProcessors()
++    val config = DecoderConfig(
++      threads = threads,
++      vp9Threads = (2 * threads).coerceIn(4, 8),
++      av1MaxFrameDelay = threads.coerceIn(1, 8),
++      av1FilmGrain = prefs.filmGrain,
++      outputBuffers = if (highRes) 10 else 16,
++      helperPath = if (prefs.use64BitDecoder) DecoderHelper.pathIfUseful(context) else null,
++    )
++    lateinit var renderer: HdrVideoRenderer
++    val factory = RenderersFactory { handler, listener, _, _, _ ->
++      renderer = HdrVideoRenderer(config, handler, listener)
++      arrayOf<Renderer>(renderer)
++    }
++    val selector = DefaultTrackSelector(context).apply {
++      parameters = buildUponParameters()
++        .setViewportSize(Int.MAX_VALUE, Int.MAX_VALUE, false)
++        .setMaxVideoSize(width, height)
++        .setExceedVideoConstraintsIfNecessary(false)
++        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
++    }
++    player = ExoPlayer.Builder(context, factory)
++      .setTrackSelector(selector)
++      .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(12_000, 12_000, 500, 1000).build())
++      .setBandwidthMeter(DefaultBandwidthMeter.Builder(context).setInitialBitrateEstimate(80_000_000).build())
++      .build()
++    view = HdrVideoView(context)
++    try {
++      view.preferDirect = true
++      view.displaySupportsHdr10 = true
++      view.configureFor(true)
++      view.contentFrameRate = fps
++      view.attachExternal(surface, width, height)
++      detail?.offset = { renderer.presentationOffsetUs }
++      if (detail != null) view.openDetail(detail) { target ->
++        if (!released && !failed) {
++          if (target == null) fail("Detail surface unavailable")
++          else runCatching {
++            track = DetailTrack(context, details, target, requireNotNull(detail)::record) { fail("No hardware detail") }
++          }.onFailure { fail("Detail decoder unavailable") }
++        }
++      }
++      player.createMessage(renderer).setType(Renderer.MSG_SET_VIDEO_OUTPUT).setPayload(view).send()
++      player.addListener(object : Player.Listener {
++        override fun onPlayerError(error: PlaybackException) = fail(error.errorCodeName)
++      })
++      player.setMediaSource(source)
++      // Let the first host timestamp choose the initial fragment before any network load.
++    } catch (e: Exception) {
++      release()
++      throw e
++    }
++  }
++
++  private fun fail(reason: String) {
++    if (released || failed) return
++    failed = true
++    Log.w("HDRTube", "Embedded HDR unavailable: $reason")
++    onFailure()
++  }
++
++  fun sync(positionMs: Long, playing: Boolean, speed: Float) {
++    if (released || failed) return
++    val now = SystemClock.elapsedRealtime()
++    val first = lastSync < 0
++    val rate = speed.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.25f, 4f) ?: 1f
++    val target = positionMs.coerceAtLeast(0)
++    if (live && (first || !playing)) lastSeek = now
++    val status = view.status
++    if (first || !playing || frames != status.renderedFrames) {
++      lastProgress = now
++      frames = status.renderedFrames
++    }
++    if (!qualified && now - lastSeek > 18000 && lastSeek > 0 && playing) return fail("Not synchronized")
++    if (playing && now - lastProgress > (if (qualified && now - visibleAt > 4000) 1600 else 15000)) return fail("No video progress")
++    var adjusted = rate
++    if (!live) {
++      val jumped = !first && abs(target - lastTarget - ((now - lastSync) * lastRate).toLong()) > 1000
++      drift = target - player.currentPosition
++      if (first || jumped || (!playing && !waitForClock && abs(drift) > 150 && now - lastSeek > 800)) {
++        // Decode ahead while Cobalt continues to show the original picture.
++        player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
++        player.seekTo(target + if (playing) (6200 * rate).toLong() else 0L)
++        lastSeek = now
++        waitForClock = playing
++        sampleStart = 0L
++        lastProgress = now
++      } else if (waitForClock) {
++        if (drift >= -135 || !playing) waitForClock = false
++      } else if (playing && abs(drift) > 25) {
++        adjusted = (rate + (drift / 1400f).coerceIn(-0.09f, 0.09f)).coerceIn(0.25f, 4f)
++      }
++    }
++    if (abs(player.playbackParameters.speed - adjusted) > 0.005f) player.setPlaybackSpeed(adjusted)
++    if (first) player.prepare()
++    player.playWhenReady = playing && !waitForClock
++    track?.sync(player.currentPosition - 78, player.isPlaying, player.playbackParameters.speed)
++    if (!playing || waitForClock || player.playbackState != Player.STATE_READY) {
++      sampleStart = 0L
++    } else {
++      if (abs(drift) > 350) {
++        if (badSince == 0L) badSince = now
++        if (now - badSince > 1700) return fail("Clock diverged")
++      } else badSince = 0L
++      if (sampleStart == 0L) {
++        sampleStart = now
++        sampleFrames = frames
++      } else if (now - sampleStart >= 1850) {
++        val measured = (frames - sampleFrames) * 1000f / (now - sampleStart)
++        val f = player.videoFormat
++        val expected = (f?.frameRate?.takeIf { it > 0 } ?: 24f) * rate
++        Log.i("ShieldHDR", "Surface ${f?.height}p: $measured fps / $expected, drift ${drift}ms")
++        // HDMI may stall the compositor for a second when changing to PQ.
++        // Do not immediately switch it back to SDR during that transition.
++        if (measured < expected * 0.84f && (!qualified || now - visibleAt > 4000)) {
++          if (++slowWindows >= 2) return fail("Frame budget missed")
++        } else slowWindows = 0
++        if (detail != null && detail.samples > 300 && detail.matches < detail.samples * 0.90)
++          return fail("Detail timestamps do not match")
++        if (abs(drift) < 90 && measured >= expected * 0.97f &&
++          (detail == null || (detail.matches > 180 && detail.matches >= detail.samples * 0.95)) && !qualified) {
++          qualified = true
++          visibleAt = now
++        }
++        sampleStart = now
++        sampleFrames = frames
++      }
++    }
++    lastSync = now
++    lastTarget = target
++    lastRate = if (playing) rate else 0f
++  }
++
++  fun label(): String {
++    if (released || failed || !qualified) return ""
++    val s = view.status
++    if (s.renderedFrames == 0L || !s.hdrSurface ||
++      (s.transfer != Transfer.PQ && s.transfer != Transfer.HLG)) return ""
++    val f = player.videoFormat ?: return ""
++    if (f.height <= 0) return ""
++    val fps = if (f.frameRate > 0) f.frameRate.roundToInt().toString() else ""
++    return if (fusion) "4K detail with 720p HDR" else "${f.height}p$fps HDR10"
++  }
++
++  fun stats(): String {
++    if (released) return "released"
++    val s = view.status
++    val dropped = (player.videoDecoderCounters?.droppedBufferCount ?: 0) + s.droppedBeforeRender
++    val offset = if (live) "live" else "${drift}ms"
++    return "${label()} detail=${detail?.matches}/${detail?.samples} frames=${s.renderedFrames} dropped=$dropped drift=$offset state=${player.playbackState} " +
++      "pos=${player.currentPosition} surface=${s.surfaceFormat} error=${s.error}"
++  }
++
++  fun release() {
++    if (released) return
++    released = true
++    track?.release()
++    try { player.release() } finally { view.release() }
++  }
++}
+diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
+new file mode 100644
+index 0000000..188e042
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
+@@ -0,0 +1,125 @@
++package app.hdrtube.yt
++
++import android.content.ContentProvider
++import android.content.ContentValues
++import android.database.Cursor
++import android.net.Uri
++import android.os.Bundle
++import android.os.SystemClock
++import android.os.Handler
++import android.os.Looper
++import android.view.Surface
++import android.util.Log
++import app.hdrtube.util.Prefs
++
++/** Signature-private bridge. Signed media URLs never leave the decoder process. */
++class HdrProbe : ContentProvider() {
++  data class Result(val video: VideoDetails, val live: LiveHdr?, val time: Long)
++
++  companion object {
++    @Volatile private var cached: Result? = null
++
++    fun resolve(id: String, prefs: Prefs): Result {
++      cached?.takeIf { it.video.id == id && SystemClock.elapsedRealtime() - it.time < 15_000 }?.let { return it }
++      val video = YouTube.details(id)
++      val live = if (video.isLive && video.hlsManifestUrl != null) {
++        runCatching { LiveHdr.resolve(video.hlsManifestUrl, 2160, prefs.effectiveCodec, strict4k = true) }.getOrNull()
++      } else null
++      return Result(video, live, SystemClock.elapsedRealtime()).also { cached = it }
++    }
++  }
++
++  private val main = Handler(Looper.getMainLooper())
++  private var player: EmbeddedPlayer? = null
++  private var output: Surface? = null
++  private var session = ""
++  @Volatile private var failed = ""
++  @Volatile private var label = ""
++  private var lastLog = 0L
++  private val timeout = Runnable { stop() }
++
++  private fun stop() {
++    main.removeCallbacks(timeout)
++    player?.release()
++    player = null
++    output?.release()
++    output = null
++    label = ""
++    session = ""
++  }
++
++  override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
++    if (callingPackage != "io.gh.reisxd.tizentube.cobalt.hdr" || arg == null ||
++        !arg.matches(Regex("[a-zA-Z0-9_-]{11}"))) return null
++    val ctx = requireNotNull(context)
++    val prefs = Prefs(ctx)
++    if (method == "hdr") {
++      val result = runCatching { resolve(arg, prefs) }.getOrNull() ?: return null
++      val video = result.video
++      val live = result.live
++      val cap = prefs.maxHeight.takeIf { it > 0 } ?: 2160
++      val best = video.hdrVideo.filter { it.height == 2160 && it.height <= cap && it.width == 3840 }
++        .maxByOrNull { it.height }
++      return Bundle().apply {
++        putBoolean("hdr", if (video.isLive) live != null else best != null)
++        putInt("height", live?.height ?: best?.height ?: 0)
++        putInt("fps", live?.fps?.toInt() ?: best?.fps ?: 0)
++      }
++    }
++    val data = extras ?: return null
++    val token = data.getString("session") ?: return null
++    when (method) {
++      "open" -> {
++        val result = cached?.takeIf { it.video.id == arg } ?: return null
++        @Suppress("DEPRECATION")
++        val target = data.getParcelable<Surface>("surface") ?: return null
++        val width = data.getInt("width").coerceIn(320, 3840)
++        val height = data.getInt("height").coerceIn(180, 2160)
++        main.post {
++          stop()
++          failed = ""
++          session = token
++          output = target
++          val fail = { main.post { if (session == token) { failed = token; stop() } }; Unit }
++          try {
++            player = EmbeddedPlayer(ctx, result, target, width, height, fail)
++            main.postDelayed(timeout, 5000)
++          } catch (e: Exception) {
++            Log.w("ShieldHDR", "Surface unavailable", e)
++            fail()
++          }
++        }
++      }
++      "sync" -> main.post {
++        if (session != token) return@post
++        main.removeCallbacks(timeout)
++        main.postDelayed(timeout, 5000)
++        val playing = data.getBoolean("playing")
++        val speed = data.getFloat("speed", 1f)
++        val elapsed = (SystemClock.elapsedRealtime() - data.getLong("sample")).coerceIn(0, 500)
++        val position = data.getLong("ms") + if (playing) (elapsed * speed).toLong() else 0
++        val active = player ?: return@post
++        active.sync(position, playing, speed)
++        label = active.label()
++        if (SystemClock.elapsedRealtime() - lastLog > 3000) {
++          Log.i("ShieldHDR", active.stats())
++          lastLog = SystemClock.elapsedRealtime()
++        }
++      }
++      "close" -> main.post { if (session == token) stop() }
++      else -> return null
++    }
++    return Bundle().apply {
++      putBoolean("failed", failed == token)
++      putString("label", label)
++    }
++  }
++
++  override fun onCreate() = true
++  override fun getType(uri: Uri): String? = null
++  override fun insert(uri: Uri, values: ContentValues?): Uri? = null
++  override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
++  override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
++  override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
++                     selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
++}
+diff --git a/app/src/main/java/app/hdrtube/yt/LiveHdr.kt b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
+new file mode 100644
+index 0000000..8a803b8
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
+@@ -0,0 +1,135 @@
++package app.hdrtube.yt
++
++import android.net.Uri
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.StreamKey
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.ByteArrayDataSource
++import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.DataSpec
++import androidx.media3.exoplayer.hls.HlsMediaSource
++import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
++import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
++import app.hdrtube.decoder.CodecString
++import app.hdrtube.decoder.Transfer
++import app.hdrtube.net.Http
++import app.hdrtube.util.CodecPreference
++import okhttp3.Request
++import java.util.concurrent.TimeUnit
++
++/** Keep the HLS tracker in charge of live timing, rendition reloads and audio sync. */
++@UnstableApi
++class LiveHdr private constructor(
++  internal val item: MediaItem,
++  private val master: ByteArray,
++  val width: Int,
++  val height: Int,
++  val fps: Float,
++  val reason: String,
++) {
++  fun source(dsf: DataSource.Factory): HlsMediaSource {
++    // Pin the exact master whose indices we selected. Every child playlist and
++    // segment still goes to the network, including low-latency HLS updates.
++    val factory = DataSource.Factory {
++      val network = dsf.createDataSource()
++      object : DataSource by network {
++        private var active: DataSource = network
++        override fun open(dataSpec: DataSpec): Long {
++          active = if (dataSpec.uri == item.localConfiguration!!.uri) ByteArrayDataSource(master) else network
++          return active.open(dataSpec)
++        }
++        override fun getUri(): Uri? = active.uri
++        override fun read(buffer: ByteArray, offset: Int, length: Int) = active.read(buffer, offset, length)
++        override fun close() = active.close()
++      }
++    }
++    return HlsMediaSource.Factory(factory).createMediaSource(item)
++  }
++
++  companion object {
++    /** Blocking. A non-HDR master or failed probe leaves normal hardware HLS playback intact. */
++    fun resolve(url: String, maxHeight: Int, codecPref: CodecPreference, strict4k: Boolean = false): LiveHdr? = try {
++      val call = Http.client.newCall(Request.Builder().url(url).build())
++      call.timeout().timeout(5, TimeUnit.SECONDS)
++      call.execute().use { response ->
++        if (!response.isSuccessful) null
++        else response.body?.let { parse(response.request.url.toString(), it.string(), maxHeight, codecPref, strict4k) }
++      }
++    } catch (_: Exception) {
++      null
++    }
++
++    private val codecs = Regex("""\bCODECS="([^"]+)"""")
++    private val range = Regex("""(?:[:,])VIDEO-RANGE=(HLG|PQ|SDR)(?:,|$)""")
++
++    // Media3 does not propagate VIDEO-RANGE for VP9/AV1. Complete abbreviated
++    // RFC 6381 strings so the renderer knows PQ versus HLG even for VP9.
++    private fun withTransfer(line: String): String {
++      if (!line.startsWith("#EXT-X-STREAM-INF:")) return line
++      val trc = when (range.find(line)?.groupValues?.get(1)) {
++        "PQ" -> "16"
++        "HLG" -> "18"
++        "SDR" -> "01"
++        else -> return line
++      }
++      return codecs.replace(line) { match ->
++        val normalized = match.groupValues[1].split(',').joinToString(",") {
++          val codec = it.trim()
++          val p = codec.split('.')
++          when {
++            codec == "vp9.2" -> "vp09.02.51.10.01.09.$trc.09.00"
++            p.size == 4 && p[0] == "vp09" -> "$codec.01.09.$trc.09.00"
++            p.size == 4 && p[0] == "av01" -> "$codec.0.110.09.$trc.09.0"
++            else -> codec
++          }
++        }
++        "CODECS=\"$normalized\""
++      }
++    }
++
++    internal fun parse(url: String, text: String, maxHeight: Int, codecPref: CodecPreference, strict4k: Boolean = false): LiveHdr? {
++      val master = text.lineSequence().joinToString("\n", transform = ::withTransfer).toByteArray()
++      val uri = Uri.parse(url)
++      val playlist = HlsPlaylistParser().parse(uri, master.inputStream()) as? HlsMultivariantPlaylist ?: return null
++      val order = when (codecPref) {
++        CodecPreference.AV1_FIRST -> listOf("av01", "vp09")
++        CodecPreference.AV1_ONLY -> listOf("av01")
++        CodecPreference.VP9_ONLY -> listOf("vp09")
++        else -> listOf("vp09", "av01")
++      }
++      for (codec in order) {
++        val candidates = playlist.variants.withIndex().filter { (_, variant) ->
++          val f = variant.format
++          val info = CodecString.parse(f.codecs) ?: return@filter false
++          val limit = when {
++            maxHeight > 0 -> maxHeight
++            f.frameRate <= 0 || f.frameRate > 30 -> 1080
++            f.frameRate > 24 -> 1440
++            else -> 2160
++          }
++          (!strict4k || (f.width == 3840 && f.height == 2160)) &&
++            f.roleFlags and C.ROLE_FLAG_TRICK_PLAY == 0 &&
++            f.width > 0 && f.height in 1..limit && f.width <= 3840 &&
++            f.codecs.orEmpty().split(',').any { it.trim().startsWith(if (codec == "vp09") "vp09.02." else "av01.0.") } &&
++            info.bitDepth == 10 && (info.transfer == Transfer.PQ || info.transfer == Transfer.HLG) &&
++            (variant.audioGroupId == null || playlist.muxedAudioFormat != null ||
++              playlist.audios.any { it.groupId == variant.audioGroupId })
++        }
++        val top = candidates.maxByOrNull { it.value.format.height }?.value ?: continue
++        val f = top.format
++        val transfer = CodecString.parse(f.codecs)!!.transfer
++        val keys = candidates.filter { (_, v) ->
++          v.audioGroupId == top.audioGroupId && CodecString.parse(v.format.codecs)?.transfer == transfer
++        }.map { StreamKey(HlsMultivariantPlaylist.GROUP_INDEX_VARIANT, it.index) }.toMutableList()
++        playlist.audios.forEachIndexed { index, audio ->
++          if (audio.groupId == top.audioGroupId) keys.add(StreamKey(HlsMultivariantPlaylist.GROUP_INDEX_AUDIO, index))
++        }
++        val item = MediaItem.Builder().setUri(uri).setStreamKeys(keys).build()
++        return LiveHdr(item, master, f.width, f.height, f.frameRate.coerceAtLeast(0f),
++          "Live HDR $transfer $codec up to ${f.height}p")
++      }
++      return null
++    }
++  }
++}
+diff --git a/app/src/test/java/app/hdrtube/LiveHdrTest.kt b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
+new file mode 100644
+index 0000000..209b17e
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
+@@ -0,0 +1,52 @@
++package app.hdrtube
++
++import androidx.media3.common.StreamKey
++import app.hdrtube.util.CodecPreference
++import app.hdrtube.yt.LiveHdr
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [34])
++class LiveHdrTest {
++  private val master = """#EXTM3U
++#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Other",URI="other.m3u8"
++#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",NAME="Main",URI="main.m3u8"
++#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="a"
++sdr.m3u8
++#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="vp09.02.51.10,mp4a.40.2",VIDEO-RANGE=HLG,AUDIO="b"
++vp9.m3u8
++#EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS="vp09.02.51.10,mp4a.40.2",VIDEO-RANGE=HLG,AUDIO="b"
++large.m3u8
++#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="av01.0.08M.10,mp4a.40.2",VIDEO-RANGE=PQ,AUDIO="a"
++av1.m3u8
++"""
++  private fun parse(text: String, codec: CodecPreference = CodecPreference.AUTO) =
++    LiveHdr.parse("https://example.com/master.m3u8", text, 1080, codec)
++
++  @Test fun filtersVideoAndAssociatedAudio() {
++    val live = parse(master)!!
++    assertEquals("Live HDR HLG vp09 up to 1080p", live.reason)
++    assertEquals(listOf(StreamKey(0, 1), StreamKey(1, 1)), live.item.localConfiguration!!.streamKeys)
++    assertEquals("Live HDR PQ av01 up to 720p", parse(master, CodecPreference.AV1_FIRST)!!.reason)
++  }
++
++  @Test fun rejectsSDRAndHardwareCodecs() {
++    assertNull(parse(master.replace("HLG", "SDR").replace("PQ", "SDR")))
++    assertNull(parse(master.replace("vp09.02.51.10", "hvc1.2.4.L153.B0"), CodecPreference.VP9_ONLY))
++    assertNull(parse(master.replace("vp09.02.51.10", "vp09.00.51.08"), CodecPreference.VP9_ONLY))
++  }
++
++  @Test fun strict4kDoesNotIncludeLowerVariants() {
++    fun select(text: String) = LiveHdr.parse("https://example.com/master.m3u8", text,
++      2160, CodecPreference.AUTO, strict4k = true)
++    val live = select(master)!!
++    assertEquals(2160, live.height)
++    assertEquals(listOf(StreamKey(0, 2), StreamKey(1, 1)), live.item.localConfiguration!!.streamKeys)
++    assertNull(select(master.replace("3840x2160", "2560x1440")))
++  }
++}
+diff --git a/build-local.sh b/build-local.sh
+new file mode 100755
+index 0000000..4441283
+--- /dev/null
++++ b/build-local.sh
+@@ -0,0 +1,26 @@
++#!/bin/bash
++set -eu
++cd "$(dirname "$0")"
++export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
++export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
++mkdir -p native/out
++apk=native/out/HDRTube.apk
++if [[ ! -f "$apk" ]]; then
++  curl -fsSL 'https://github.com/kiwicolt/hdrtube/releases/download/apk/HDRTube.apk' -o "$apk.tmp"
++  mv "$apk.tmp" "$apk"
++fi
++echo "81e69ca8fefdb69f7574847be10f5a1ad759a4bd155972c7a55d135accceb431  $apk" | shasum -a 256 -c -
++"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
++unzip -qo "$apk" 'lib/*' -d native/out
++ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.1.12297006}"
++bin="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin"
++cpp=app/src/main/cpp
++for abi in arm64-v8a armeabi-v7a; do
++  target=aarch64-linux-android
++  if [[ "$abi" == armeabi-v7a ]]; then target=armv7a-linux-androideabi; fi
++  "$bin/${target}24-clang++" -std=c++17 -O3 -fPIC -shared -static-libstdc++ -fvisibility=hidden \
++    -Wl,--no-undefined,-z,max-page-size=16384 -Wl,-soname,libfastpresent.so \
++    "$cpp/hwpresent.cc" "$cpp/fastpresent_jni.cc" -lEGL -lGLESv3 -landroid -llog -ldl \
++    -o "native/out/lib/$abi/libfastpresent.so"
++done
++exec ./gradlew assembleRelease "$@"

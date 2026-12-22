@@ -17,6 +17,8 @@ package dev.cobalt.app;
 import android.app.Activity;
 import android.app.Service;
 import android.os.Bundle;
+import android.view.KeyEvent;
+import dev.cobalt.coat.ShieldHdr;
 import dev.cobalt.coat.ArtworkDownloaderDefault;
 import dev.cobalt.coat.CobaltActivity;
 import dev.cobalt.coat.CobaltService;
@@ -31,6 +33,26 @@ import dev.cobalt.util.Holder;
  * methods to "inject" things that can be customized.
  */
 public class MainActivity extends CobaltActivity {
+
+  private ShieldHdr hdr;
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    if (hdr == null) hdr = new ShieldHdr(this);
+    hdr.resume();
+  }
+
+  @Override
+  protected void onPause() {
+    if (hdr != null) hdr.pause();
+    super.onPause();
+  }
+
+  @Override
+  public boolean dispatchKeyEvent(KeyEvent event) {
+    return (hdr != null && hdr.key(event)) || super.dispatchKeyEvent(event);
+  }
 
   @Override
   protected StarboardBridge createStarboardBridge(String[] args, String startDeepLink) {
