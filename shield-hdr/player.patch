@@ -2316,10 +2316,10 @@ index 0000000..056e93a
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
 new file mode 100644
-index 0000000..ad0d987
+index 0000000..045f7e7
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,380 @@
 +package app.hdrtube.yt
 +
 +import android.content.Context
@@ -2337,6 +2337,7 @@ index 0000000..ad0d987
 +import androidx.media3.exoplayer.ExoPlayer
 +import androidx.media3.exoplayer.Renderer
 +import androidx.media3.exoplayer.RenderersFactory
++import androidx.media3.exoplayer.source.MediaSource
 +import androidx.media3.exoplayer.dash.DashMediaSource
 +import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 +import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
@@ -2395,7 +2396,9 @@ index 0000000..ad0d987
 +  private val onFailure: () -> Unit,
 +) {
 +  private val live = result.video.isLive
-+  private val startup = if (live) null else VodStartupTiming()
++  private var dashFallback: MediaSource? = null
++  private var recording: LiveHdr? = null
++  private var startup = if (live) null else VodStartupTiming()
 +  private val window = result.live?.window
 +  private val absoluteTime = !live || window != null
 +  private val view: HdrVideoView
@@ -2457,8 +2460,16 @@ index 0000000..ad0d987
 +      val mpd = DashManifest.build(sel.video, emptyList(), details.durationSec)
 +      val uri = Uri.parse("https://www.youtube.com/watch?v=${details.id}")
 +      val manifest = DashManifestParser().parse(uri, mpd.byteInputStream())
-+      DashMediaSource.Factory(dsf).createMediaSource(manifest,
++      val dash = DashMediaSource.Factory(dsf).createMediaSource(manifest,
 +        MediaItem.Builder().setUri(uri).setMimeType("application/dash+xml").build())
++      val hls = result.recording?.takeIf { !fusion && sel.video.last().codec == VideoCodec.VP9 &&
++        sel.video.last().width == width && sel.video.last().fps == 60 }
++      if (hls != null) {
++        Log.i("ShieldHDR", hls.reason)
++        recording = hls
++        dashFallback = dash
++        hls.source(dsf)
++      } else dash
 +    }
 +    val threads = prefs.threads.takeIf { it > 0 } ?: Runtime.getRuntime().availableProcessors()
 +    val config = DecoderConfig(
@@ -2506,7 +2517,9 @@ index 0000000..ad0d987
 +      }
 +      player.createMessage(renderer).setType(Renderer.MSG_SET_VIDEO_OUTPUT).setPayload(view).send()
 +      player.addListener(object : Player.Listener {
-+        override fun onPlayerError(error: PlaybackException) = fail(error.errorCodeName)
++        override fun onPlayerError(error: PlaybackException) {
++          if (!retryDash(error.errorCodeName)) fail(error.errorCodeName)
++        }
 +
 +        override fun onPlaybackStateChanged(playbackState: Int) {
 +          val timing = startup ?: return
@@ -2528,6 +2541,22 @@ index 0000000..ad0d987
 +    }
 +  }
 +
++  // Before the first picture, retry a failed HLS load once. The next host
++  // tick supplies the start position and prepares the replacement source.
++  private fun retryDash(reason: String): Boolean {
++    val dash = dashFallback ?: return false
++    if (released || failed || qualified || view.status.renderedFrames != 0L) return false
++    recording = null
++    dashFallback = null
++    Log.i("ShieldHDR", "HLS startup failed ($reason), trying indexed DASH")
++    startup = VodStartupTiming()
++    lastSync = -1L
++    sample = null
++    player.playWhenReady = false
++    player.setMediaSource(dash)
++    return true
++  }
++
 +  private fun fail(reason: String) {
 +    if (released || failed) return
 +    failed = true
@@ -2547,6 +2576,7 @@ index 0000000..ad0d987
 +      lastProgress = now
 +      frames = status.renderedFrames
 +    }
++    if (!first && playing && now - lastProgress > 7500 && retryDash("timeout")) return
 +    if (!qualified && now - lastSeek > 18000 && lastSeek > 0 && playing) return fail("Not synchronized")
 +    if (playing && now - lastProgress > (if (qualified && now - visibleAt > 4000) 1600 else 15000)) return fail("No video progress")
 +    var adjusted = rate
@@ -2564,8 +2594,9 @@ index 0000000..ad0d987
 +          window != null -> window.nextKeyframe(target, (3100 * rate).toLong())
 +          retry != null -> {
 +            Log.i("ShieldHDR", "Late first load by ${drift}ms, retrying ${retry - target}ms ahead")
-+            retry
++            recording?.nextSegment(retry) ?: retry
 +          }
++          recording != null -> recording!!.nextSegment(target + (3800 * rate).toLong())
 +          else -> target + (6200 * rate).toLong()
 +        }
 +        player.seekTo(seek)
@@ -2659,7 +2690,7 @@ index 0000000..ad0d987
 +    val dropped = (player.videoDecoderCounters?.droppedBufferCount ?: 0) + s.droppedBeforeRender
 +    val offset = if (!absoluteTime) "live" else "${drift}ms"
 +    return "${label()} detail=${detail?.matches}/${detail?.samples} frames=${s.renderedFrames} dropped=$dropped drift=$offset state=${player.playbackState} " +
-+      "pos=${player.currentPosition} surface=${s.surfaceFormat} error=${s.error}"
++      "decoded=${renderer.decodedFrames} queued=${renderer.queuedAhead} pos=${player.currentPosition} surface=${s.surfaceFormat} error=${s.error}"
 +  }
 +
 +  fun release() {
@@ -2671,10 +2702,10 @@ index 0000000..ad0d987
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..3dd2fdf
+index 0000000..b30e30f
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,133 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -2691,7 +2722,7 @@ index 0000000..3dd2fdf
 +
 +/** Signature-private bridge. Signed media URLs never leave the decoder process. */
 +class HdrProbe : ContentProvider() {
-+  data class Result(val video: VideoDetails, val live: LiveHdr?, val time: Long)
++  data class Result(val video: VideoDetails, val live: LiveHdr?, val time: Long, val recording: LiveHdr? = null)
 +
 +  companion object {
 +    @Volatile private var cached: Result? = null
@@ -2705,7 +2736,11 @@ index 0000000..3dd2fdf
 +          else video.hlsManifestUrl?.let { LiveHdr.resolve(it, prefs.maxHeight, prefs.effectiveCodec) }
 +        }.getOrNull()
 +      } else null
-+      return Result(video, live, SystemClock.elapsedRealtime()).also { if (embedded) cached = it }
++      val recording = if (embedded && !video.isLive && !prefs.experimentalDetail &&
++        (prefs.maxHeight == 0 || prefs.maxHeight >= 2160)) {
++        LiveHdr.resolveRecording(video, prefs.effectiveCodec)
++      } else null
++      return Result(video, live, SystemClock.elapsedRealtime(), recording).also { if (embedded) cached = it }
 +    }
 +  }
 +
@@ -2806,10 +2841,10 @@ index 0000000..3dd2fdf
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/LiveHdr.kt b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
 new file mode 100644
-index 0000000..dc5c554
+index 0000000..98f27b7
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,237 @@
 +package app.hdrtube.yt
 +
 +import android.net.Uri
@@ -2825,6 +2860,7 @@ index 0000000..dc5c554
 +import androidx.media3.exoplayer.hls.HlsMediaSource
 +import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 +import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
++import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 +import androidx.media3.exoplayer.source.MediaSource
 +import app.hdrtube.decoder.CodecString
 +import app.hdrtube.decoder.Transfer
@@ -2843,6 +2879,9 @@ index 0000000..dc5c554
 +  val fps: Float,
 +  val reason: String,
 +  internal val window: LiveWebm.Window? = null,
++  private val child: Uri? = null,
++  private val childBytes: ByteArray? = null,
++  internal val startsMs: LongArray? = null,
 +) {
 +  fun source(dsf: DataSource.Factory): MediaSource {
 +    if (window != null) {
@@ -2857,7 +2896,11 @@ index 0000000..dc5c554
 +      object : DataSource by network {
 +        private var active: DataSource = network
 +        override fun open(dataSpec: DataSpec): Long {
-+          active = if (dataSpec.uri == item.localConfiguration!!.uri) ByteArrayDataSource(master) else network
++          active = when {
++            dataSpec.uri == item.localConfiguration!!.uri -> ByteArrayDataSource(master)
++            dataSpec.uri == child && childBytes != null -> ByteArrayDataSource(childBytes)
++            else -> network
++          }
 +          return active.open(dataSpec)
 +        }
 +        override fun getUri(): Uri? = active.uri
@@ -2866,6 +2909,23 @@ index 0000000..dc5c554
 +      }
 +    }
 +    return HlsMediaSource.Factory(factory).createMediaSource(item)
++  }
++
++  // Reuse the exact VOD playlist we timed. A changing live edge cannot be pinned.
++  internal fun withSegments(text: String): LiveHdr? {
++    val uri = child ?: return null
++    val bytes = text.toByteArray()
++    val list = HlsPlaylistParser().parse(uri, bytes.inputStream()) as? HlsMediaPlaylist ?: return null
++    if (!list.hasEndTag || list.segments.isEmpty()) return null
++    // Round up. Rounding a segment boundary down can select the previous segment.
++    val starts = LongArray(list.segments.size) { (list.segments[it].relativeStartTimeUs + 999L) / 1000L }
++    return LiveHdr(item, master, width, height, fps, reason, child = uri, childBytes = bytes, startsMs = starts)
++  }
++
++  internal fun nextSegment(minimum: Long): Long {
++    val starts = startsMs ?: return minimum
++    val index = starts.binarySearch(minimum)
++    return starts.getOrNull(if (index >= 0) index else -1 - index) ?: minimum
 +  }
 +
 +  companion object {
@@ -2888,13 +2948,58 @@ index 0000000..dc5c554
 +      } }
 +    }
 +
++    // A recording can expose the same VP9 track in an HLS playlist even when
++    // its large indexed DASH fragments fail to load. Only switch transport.
++    internal fun resolveRecording(video: VideoDetails, pref: CodecPreference): LiveHdr? {
++      val url = video.hlsManifestUrl ?: return null
++      if (video.isLive || (pref != CodecPreference.VP9_ONLY && pref != CodecPreference.VP9_FIRST)) return null
++      val top = video.hdrVideo.filter { it.width == 3840 && it.height == 2160 }
++      val track = top.filter { it.codec == VideoCodec.VP9 }.maxByOrNull { it.fps } ?: return null
++      if (track.fps != 60 || top.any { it.fps > track.fps }) return null
++      val recording = load(url, 2) { uri, text -> parseRecording(uri, text, track) } ?: return null
++      return load(recording.child?.toString() ?: return null, 3) { _, text ->
++        recording.withSegments(text)
++      }
++    }
++
++    internal fun parseRecording(url: String, text: String, track: AdaptiveFormat): LiveHdr? {
++      val info = CodecString.parse(track.codecs) ?: return null
++      val transfer = info.transfer ?: return null
++      if (track.width != 3840 || track.height != 2160 || track.fps != 60 ||
++        !track.isHdr || !track.codecs.startsWith("vp09.02.") || info.bitDepth != 10 || !info.bt2020 ||
++        (transfer != Transfer.PQ && transfer != Transfer.HLG) ||
++        track.transfer != (if (transfer == Transfer.PQ) 16 else 18)) return null
++      val master = text.lineSequence().joinToString("\n") { line ->
++        // Reject conflicting explicit transfer metadata on the chosen track.
++        val expected = range.find(line)?.groupValues?.get(1)
++        if (line.startsWith("#EXT-X-STREAM-INF:") && expected != null && expected != transfer.name)
++          codecs.replace(line) { "CODECS=\"unknown\"" }
++        else withTransfer(line)
++      }.toByteArray()
++      val uri = Uri.parse(url)
++      val playlist = HlsPlaylistParser().parse(uri, master.inputStream()) as? HlsMultivariantPlaylist ?: return null
++      val chosen = playlist.variants.withIndex().filter { (_, variant) ->
++        val f = variant.format
++        f.roleFlags and C.ROLE_FLAG_TRICK_PLAY == 0 && f.width == track.width && f.height == track.height &&
++          f.frameRate in 59.93f..60f && f.codecs.orEmpty().split(',').any { it.trim().startsWith("vp09.02.") } &&
++          CodecString.parse(f.codecs) == info
++      }.maxByOrNull { it.value.format.peakBitrate } ?: return null
++      val key = StreamKey(HlsMultivariantPlaylist.GROUP_INDEX_VARIANT, chosen.index)
++      val item = MediaItem.Builder().setUri(uri).setStreamKeys(listOf(key)).build()
++      return LiveHdr(item, master, track.width, track.height, chosen.value.format.frameRate,
++        "Recording HDR HLS VP9 2160p60 $transfer", child = chosen.value.url)
++    }
++
 +    /** Blocking. A non-HDR master or failed probe leaves normal hardware HLS playback intact. */
-+    fun resolve(url: String, maxHeight: Int, codecPref: CodecPreference, nativeOnly: Boolean = false): LiveHdr? = try {
++    fun resolve(url: String, maxHeight: Int, codecPref: CodecPreference, nativeOnly: Boolean = false): LiveHdr? =
++      load(url, 5) { uri, text -> parse(uri, text, maxHeight, codecPref, nativeOnly) }
++
++    private fun load(url: String, seconds: Long, parseMaster: (String, String) -> LiveHdr?): LiveHdr? = try {
 +      val call = Http.client.newCall(Request.Builder().url(url).build())
-+      call.timeout().timeout(5, TimeUnit.SECONDS)
++      call.timeout().timeout(seconds, TimeUnit.SECONDS)
 +      call.execute().use { response ->
 +        if (!response.isSuccessful) null
-+        else response.body?.let { parse(response.request.url.toString(), it.string(), maxHeight, codecPref, nativeOnly) }
++        else response.body?.let { parseMaster(response.request.url.toString(), it.string()) }
 +      }
 +    } catch (_: Exception) {
 +      null
@@ -3088,10 +3193,10 @@ index 011d51d..662b645 100644
        null
 diff --git a/app/src/test/java/app/hdrtube/LiveHdrTest.kt b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
 new file mode 100644
-index 0000000..0d5fdb8
+index 0000000..ac95262
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,151 @@
 +package app.hdrtube
 +
 +import android.net.Uri
@@ -3160,6 +3265,47 @@ index 0000000..0d5fdb8
 +    approxDurationMs = 0, isHdr = true, audioSampleRate = 0, audioChannels = 0,
 +    audioIsDefault = true, audioTrackName = null, isDrc = false, transfer = 16, targetDurationSec = 5,
 +  )
++
++  @Test fun recordingPinsOnlyMatchingVideoAtFullRate() {
++    val track = webm.copy(width = 3840, height = 2160, fps = 60, targetDurationSec = 0,
++      initStart = 0, initEnd = 10, indexStart = 11, indexEnd = 50)
++    val hdr = master.replace("HLG", "PQ").replace("vp09.02.51.10", track.codecs)
++    val text = hdr + """#EXT-X-STREAM-INF:BANDWIDTH=24000000,RESOLUTION=3840x2160,FRAME-RATE=30,CODECS="vp09.02.51.10,mp4a.40.2",VIDEO-RANGE=PQ,AUDIO="b"
++slow.m3u8
++"""
++    fun select(m: String, f: AdaptiveFormat = track) =
++      LiveHdr.parseRecording("https://example.com/master.m3u8", m, f)
++    assertEquals(listOf(StreamKey(0, 2)), select(text)!!.item.localConfiguration!!.streamKeys)
++    assertEquals(59.94f, select(hdr.replace("FRAME-RATE=60", "FRAME-RATE=59.94"))!!.fps, 0.001f)
++    assertNull(select(hdr.replace("3840x2160", "2560x1440")))
++    assertNull(select(hdr.replace("FRAME-RATE=60", "FRAME-RATE=30")))
++    assertNull(select(hdr.replace("VIDEO-RANGE=PQ", "VIDEO-RANGE=SDR")))
++    assertNull(select(hdr.replace(track.codecs, "vp09.02.51.10.01.09.18.09.00")))
++    assertNull(select(hdr.replace(track.codecs, "vp09.00.51.08")))
++    assertNull(select(hdr, track.copy(fps = 30)))
++    assertNull(select(hdr, track.copy(transfer = 18)))
++  }
++
++  @Test fun recordingStartsAtTheNextWholeSegmentAndNeverPinsALiveWindow() {
++    val track = webm.copy(width = 3840, height = 2160, targetDurationSec = 0)
++    val recording = LiveHdr.parseRecording("https://example.com/master.m3u8",
++      master.replace("HLG", "PQ"), track)!!
++    val segments = """#EXTM3U
++#EXT-X-TARGETDURATION:5
++#EXTINF:4.23333,
++one.m4s
++#EXTINF:4.16667,
++two.m4s
++#EXTINF:4.3,
++three.m4s
++"""
++    assertNull(recording.withSegments(segments))
++    val vod = recording.withSegments(segments + "#EXT-X-ENDLIST\n")!!
++    assertEquals(4234L, vod.nextSegment(3800))
++    assertEquals(4234L, vod.nextSegment(4234))
++    assertEquals(8400L, vod.nextSegment(4235))
++    assertEquals(11000L, vod.nextSegment(11000))
++  }
 +
 +  @Test fun liveWebmRequiresNativeResolutionAndActualHdr() {
 +    val hd = webm.copy(width = 1920, height = 1080)
@@ -3378,6 +3524,122 @@ index 7a029db..d5c4bd3 100755
  popd >/dev/null
 
  rm -rf "$PREFIX/lib/pkgconfig" "$PREFIX/share"
+diff --git a/native/patches/ffmpeg-vp9-entropy.patch b/native/patches/ffmpeg-vp9-entropy.patch
+new file mode 100644
+index 0000000..d56cdd1
+--- /dev/null
++++ b/native/patches/ffmpeg-vp9-entropy.patch
+@@ -0,0 +1,110 @@
++diff --git a/libavcodec/vp9block.c b/libavcodec/vp9block.c
++--- a/libavcodec/vp9block.c
+++++ b/libavcodec/vp9block.c
++@@ -804,7 +804,8 @@
++ // FIXME merge cnt/eob arguments?
++ static av_always_inline int
++ decode_coeffs_b_generic(VPXRangeCoder *c, int16_t *coef, int n_coeffs,
++-                        int is_tx32x32, int is8bitsperpixel, int bpp, unsigned (*cnt)[6][3],
+++                        int is_tx32x32, int is8bitsperpixel, int bpp, int collect,
+++                        unsigned (*cnt)[6][3],
++                         unsigned (*eob)[6][2], const uint8_t (*p)[6][11],
++                         int nnz, const int16_t *scan, const int16_t (*nb)[2],
++                         const int16_t *band_counts, const int16_t *qmul)
++@@ -817,13 +818,15 @@
++         int val, rc;
++
++         val = vpx_rac_get_prob_branchy(c, tp[0]); // eob
++-        eob[band][nnz][val]++;
+++        if (collect)
+++            eob[band][nnz][val]++;
++         if (!val)
++             break;
++
++ skip_eob:
++         if (!vpx_rac_get_prob_branchy(c, tp[1])) { // zero
++-            cnt[band][nnz][0]++;
+++            if (collect)
+++                cnt[band][nnz][0]++;
++             if (!--band_left)
++                 band_left = band_counts[++band];
++             cache[scan[i]] = 0;
++@@ -836,11 +839,13 @@
++
++         rc = scan[i];
++         if (!vpx_rac_get_prob_branchy(c, tp[2])) { // one
++-            cnt[band][nnz][1]++;
+++            if (collect)
+++                cnt[band][nnz][1]++;
++             val       = 1;
++             cache[rc] = 1;
++         } else {
++-            cnt[band][nnz][2]++;
+++            if (collect)
+++                cnt[band][nnz][2]++;
++             if (!vpx_rac_get_prob_branchy(c, tp[3])) { // 2, 3, 4
++                 if (!vpx_rac_get_prob_branchy(c, tp[4])) {
++                     cache[rc] = val = 2;
++@@ -928,7 +933,7 @@
++                                 const int16_t (*nb)[2], const int16_t *band_counts,
++                                 const int16_t *qmul)
++ {
++-    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 0, 1, 8, cnt, eob, p,
+++    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 0, 1, 8, 1, cnt, eob, p,
++                                    nnz, scan, nb, band_counts, qmul);
++ }
++
++@@ -938,18 +943,30 @@
++                                   const int16_t (*nb)[2], const int16_t *band_counts,
++                                   const int16_t *qmul)
++ {
++-    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 1, 1, 8, cnt, eob, p,
+++    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 1, 1, 8, 1, cnt, eob, p,
++                                    nnz, scan, nb, band_counts, qmul);
++ }
++
+++// In frame-parallel mode vp9_decode_frame never adapts probabilities from
+++// symbol counts. Keep the range coder local to each transform so AArch64
+++// can leave its state in registers until the last coefficient.
++ static int decode_coeffs_b_16bpp(VP9TileData *td, int16_t *coef, int n_coeffs,
++                                  unsigned (*cnt)[6][3], unsigned (*eob)[6][2],
++                                  const uint8_t (*p)[6][11], int nnz, const int16_t *scan,
++                                  const int16_t (*nb)[2], const int16_t *band_counts,
++                                  const int16_t *qmul)
++ {
++-    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 0, 0, td->s->s.h.bpp, cnt, eob, p,
++-                                   nnz, scan, nb, band_counts, qmul);
+++#if ARCH_AARCH64
+++    if (td->s->s.h.bpp == 10 && td->s->s.h.parallelmode) {
+++        VPXRangeCoder coder = *td->c;
+++        int n = decode_coeffs_b_generic(&coder, coef, n_coeffs, 0, 0, 10, 0, NULL, NULL,
+++                                        p, nnz, scan, nb, band_counts, qmul);
+++        *td->c = coder;
+++        return n;
+++    }
+++#endif
+++    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 0, 0, td->s->s.h.bpp, 1, cnt,
+++                                   eob, p, nnz, scan, nb, band_counts, qmul);
++ }
++
++ static int decode_coeffs_b32_16bpp(VP9TileData *td, int16_t *coef, int n_coeffs,
++@@ -958,8 +975,17 @@
++                                    const int16_t (*nb)[2], const int16_t *band_counts,
++                                    const int16_t *qmul)
++ {
++-    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 1, 0, td->s->s.h.bpp, cnt, eob, p,
++-                                   nnz, scan, nb, band_counts, qmul);
+++#if ARCH_AARCH64
+++    if (td->s->s.h.bpp == 10 && td->s->s.h.parallelmode) {
+++        VPXRangeCoder coder = *td->c;
+++        int n = decode_coeffs_b_generic(&coder, coef, n_coeffs, 1, 0, 10, 0, NULL, NULL,
+++                                        p, nnz, scan, nb, band_counts, qmul);
+++        *td->c = coder;
+++        return n;
+++    }
+++#endif
+++    return decode_coeffs_b_generic(td->c, coef, n_coeffs, 1, 0, td->s->s.h.bpp, 1, cnt,
+++                                   eob, p, nnz, scan, nb, band_counts, qmul);
++ }
++
++ static av_always_inline int decode_coeffs(VP9TileData *td, int is8bitsperpixel)
 diff --git a/native/patches/ffmpeg-vp9-shield.patch b/native/patches/ffmpeg-vp9-shield.patch
 new file mode 100644
 index 0000000..f125692

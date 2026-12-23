@@ -11,6 +11,26 @@ void tegra_views_close(void*);
 bool tegra_stage(void*, const void* const[3], int, int, GLuint, GLuint);
 
 #include "ivf.h"
+#ifdef HYBRID
+void finish_hybrid();
+#endif
+#ifdef CHECKSUM
+#include <arm_acle.h>
+void checksum(const SdPicture& pic) {
+  printf("crc %lld", (long long)pic.pts);
+  for (int i = 0; i < 3; ++i) {
+    uint32_t crc = 0;
+    const int size = pic.strides[i] * (pic.height >> (i != 0));
+    for (int j = 0; j < size; j += 8) {
+      uint64_t bits;
+      memcpy(&bits, pic.planes[i] + j, 8);
+      crc = __crc32cd(crc, bits);
+    }
+    printf(" %08x", crc);
+  }
+  printf("\n");
+}
+#endif
 
 // A full queue blocks decode. Pictures are held through glFinish so the decoder
 // cannot recycle them while the GPU reads them. A null picture marks EOF.
@@ -65,6 +85,9 @@ void decodeClip(const Packets& packets, Queue& queue, int w, int h) {
   require(sd_drain(dec) == SD_OK, sd_last_error(dec));
   receive(true);
   queue.put(nullptr);
+#ifdef HYBRID
+  finish_hybrid();
+#endif
   sd_close(dec);
 }
 
@@ -98,8 +121,12 @@ void compareRgb(const Offscreen& target, const SdPicture& pic) {
 
 int main(int argc, char** argv) {
   setbuf(stdout, nullptr);
+#if defined(HYBRID) || defined(CHECKSUM)
+  require(argc == 3, "mode flag");
+#else
   require(argc == 2 || (argc == 3 && strcmp(argv[2], "--compare") == 0),
           "playback clip.ivf [--compare]");
+#endif
   int w, h;
   auto packets = readClip(argv[1], w, h);
   Offscreen target(w, h);
@@ -120,7 +147,10 @@ int main(int argc, char** argv) {
     auto end = Clock::now();
     stageMs += std::chrono::duration<double, std::milli>(mid - begin).count();
     drawMs += std::chrono::duration<double, std::milli>(end - mid).count();
-    if (argc == 3 && count % 17 == 0) {
+#ifdef CHECKSUM
+    checksum(*pic);
+#endif
+    if (argc == 3 && !strcmp(argv[2], "--compare") && count % 17 == 0) {
       compareRgb(target, *pic);
       ++checks;
     }

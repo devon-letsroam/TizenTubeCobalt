@@ -10,7 +10,7 @@ using Packets = std::vector<std::vector<uint8_t>>;
 using Clock = std::chrono::steady_clock;
 constexpr int warmup = 10;
 
-void require(bool ok, const char* reason) {
+inline void require(bool ok, const char* reason) {
   if (!ok) {
     fprintf(stderr, "Failed: %s\n", reason);
     // Never unwind the GL context or destroy the pool while the other thread is running.
@@ -18,9 +18,9 @@ void require(bool ok, const char* reason) {
   }
 }
 
-uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
+inline uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
 
-Packets readClip(const char* path, int& w, int& h) {
+inline Packets readClip(const char* path, int& w, int& h) {
   FILE* file = fopen(path, "rb");
   require(file, "open clip");
   uint8_t head[32];

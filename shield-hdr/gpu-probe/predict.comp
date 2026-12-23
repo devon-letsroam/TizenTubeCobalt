@@ -5,22 +5,40 @@ precision highp float;
 // Each dispatch shares a single VP9 reference plane and interpolation filter.
 // Each command supplies the tile's plane coordinates and signed Q4 motion.
 layout(local_size_x = 128) in;
+#ifdef HYBRID
+layout(push_constant) uniform Args {
+    int baseCmd, offset, dst, width, height, kernel;
+};
+layout(std430, binding = 0) readonly buffer Jobs { ivec4 taps[96]; ivec4 motion[]; };
+layout(std430, binding = 1) readonly buffer Source { uint ref[]; };
+layout(std430, binding = 2) writeonly buffer Destination { uint pairs[]; };
+#else
 layout(binding = 0) uniform highp usampler2D refPlane;
 uniform ivec4 taps[32];
 uniform int baseCmd;
 layout(std430, binding = 0) readonly buffer Commands { ivec4 motion[]; };
 layout(std430, binding = 1) writeonly buffer OutputPlane { uint pairs[]; };
 
+const int kernel = 0;
+#endif
+
 // A 16-sample span needs three preceding and four following samples.
 shared int src[24 * 24];
 shared int tmp[23 * 16];
 
 int fetchRef(ivec2 p, ivec2 last) {
-    return int(texelFetch(refPlane, clamp(p, ivec2(0), last), 0).r);
+    p = clamp(p, ivec2(0), last);
+#ifdef HYBRID
+    uint word = ref[offset + (p.y * width + p.x) / 2];
+    return int((word >> (16 * (p.x & 1))) & 1023u);
+#else
+    return int(texelFetch(refPlane, p, 0).r);
+#endif
 }
 
 // VP9 rounds and clips to 10 bits after each pass, including the first.
 int filter8(ivec4 lo, ivec4 hi, int phase) {
+    phase += kernel * 16;
     ivec4 s = taps[2 * phase] * lo + taps[2 * phase + 1] * hi;
     return clamp((s.x + s.y + s.z + s.w + 64) >> 7, 0, 1023);
 }
@@ -43,10 +61,20 @@ void main() {
     // Arithmetic shift gives the lower pixel even for negative displacements.
     ivec2 origin = cmd.xy + (cmd.zw >> 4);
     ivec2 phase = cmd.zw & ivec2(15);
-    ivec2 last = textureSize(refPlane, 0) - ivec2(1);
+#ifdef HYBRID
+    ivec2 last = ivec2(width, height) - 1;
+    int outIndex = dst + ((cmd.y + lane / 8) * width + cmd.x) / 2 + lane % 8;
+#else
+    ivec2 last = textureSize(refPlane, 0) - 1;
+    int outIndex = index * 128 + lane;
+#endif
     int rows = phase.y == 0 ? 16 : 23;
     if (phase.x != 0) {
         ivec2 start = origin - ivec2(3, phase.y == 0 ? 0 : 3);
+#ifdef HYBRID
+        for (int i = lane; i < rows * 24; i += 128)
+            src[i] = fetchRef(start + ivec2(i % 24, i / 24), last);
+#else
         // Gather a 2x2 footprint in one transaction. Target its center,
         // half a texel from the nearest boundary on each side.
         vec2 scale = 1. / vec2(last + 1);
@@ -59,6 +87,7 @@ void main() {
             src[j+24] = quad.x;
             src[j+25] = quad.y;
         }
+#endif
     }
     barrier();
 
@@ -84,5 +113,5 @@ void main() {
         ivec2 p = origin + ivec2(i % 16, i / 16);
         result = ivec2(fetchRef(p, last), fetchRef(p + ivec2(1, 0), last));
     }
-    pairs[index * 128 + lane] = uint(result.x) | (uint(result.y) << 16);
+    pairs[outIndex] = uint(result.x) | (uint(result.y) << 16);
 }
