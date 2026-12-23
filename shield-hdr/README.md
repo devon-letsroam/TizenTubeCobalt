@@ -15,12 +15,23 @@ Re-run the host refresh tool for new Cobalt releases. It checks the APK signer, 
 
 ## Limits
 
-A 4K HDMI mode does not establish 4K source playback. The plugin checks timing before revealing the HDR layer. The Shield's VP9 hardware supports profile 0, so YouTube 10-bit streams need software decoding. Live playback depends on the HLS variants provided. Some public streams expose only SDR. HDR10 display mapping remains TV dependent.
+A 4K HDMI mode does not establish 4K source playback. The plugin checks timing before revealing the HDR layer. The Shield's VP9 hardware supports profile 0, so YouTube 10-bit streams need software decoding. Live playback depends on the WebM segments and HLS variants provided. Some public streams expose only SDR. HDR10 display mapping remains TV dependent.
 
 ## Playback policy
 
-The embedded player requires a 3840×2160 source and display by default. It preloads HDR while Cobalt continues playing. If the timing check fails, Cobalt keeps its own adaptive video and may select SDR or a lower resolution. This cannot guarantee sustained 4K60. Live HLS selection accepts 4K PQ or HLG variants only. Live edge alignment between the two players still needs device testing.
+For recordings the embedded player requires a 3840×2160 source and display by default. It preloads HDR while Cobalt continues playing. If the timing check fails, Cobalt keeps its own adaptive video and may select SDR or a lower resolution. This cannot guarantee sustained 4K60. For live broadcasts it selects the highest native resolution up to 2160p and looks for HDR at that resolution. The WebM path accounts for a partial initial segment, starts on a keyframe and follows Cobalt's broadcast clock. The HLS fallback follows its own live edge and may differ from the Cobalt timeline. The standalone player keeps HLS audio. Live sync and frame rate can vary across streams.
 
 The optional experimental detail setting in HDR Tube pairs hardware-decoded 4K SDR frames with matching 720p PQ frames for high frame rate recordings. This approximates highlight detail and adds a third simultaneous stream. It is off by default. Neither this experiment nor full software decoding sustained 60 fps in Shield testing.
 
 For a playback check, inspect `adb logcat -s ShieldHDR:I HDRTube:W HdrTubeDirect:I` for frame rate, drift and buffer dimensions. Check the current color mode in `adb shell dumpsys SurfaceFlinger` and the TV's HDR indicator separately. A PQ buffer can exist during preloading while the display is still SDR.
+
+## Tegra rendering and tests
+
+The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The original integer shader remains the fallback. Filtering can differ by a few 10-bit code values.
+
+Two standalone GPU tests run offscreen with the Android NDK and an authorized Shield. Run these from this directory, supplying the target serial and ADB server port.
+
+- `gpu-probe/chroma.sh ./player SERIAL PORT` compares both rendering paths at 3840×2160. It measures frame upload and drawing separately from drawing alone and checks RGB differences.
+- `gpu-probe/run.sh SERIAL PORT` tests a compute shader for single-reference VP9 luma prediction on synthetic 16×16 motion commands. The probe checks CPU reference values at the edges and across the image. It omits entropy decoding, inverse transforms, residuals, chroma, in-loop filtering and display. This kernel is experimental and separate from playback.
+
+Both tests use synthetic inputs. Use the display and dropped-frame checks above for actual playback.

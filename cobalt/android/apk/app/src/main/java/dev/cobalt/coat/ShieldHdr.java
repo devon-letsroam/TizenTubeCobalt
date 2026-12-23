@@ -31,7 +31,18 @@ public final class ShieldHdr {
     private String session = "";
     private String label = "";
     private SurfaceView layer;
-    private View source;
+    private SurfaceView source;
+    private Bundle pending;
+    private long openAfter;
+    private final Runnable refreshBadge = this::quality;
+    private final View.OnLayoutChangeListener layout = (v,l,t,r,b,ol,ot,or,ob) -> fit();
+    private final View.OnAttachStateChangeListener attachment = new View.OnAttachStateChangeListener() {
+        @Override public void onViewAttachedToWindow(View v) {}
+        @Override public void onViewDetachedFromWindow(View v) {
+            // Cobalt may replace its video surface while the activity is still active.
+            ui.post(() -> { if (source == v) clear(); });
+        }
+    };
     private boolean opened;
     private boolean showing;
     private ContentProviderClient connection; // worker only
@@ -58,7 +69,25 @@ public final class ShieldHdr {
         clear();
         video = "";
     }
-    public boolean key(KeyEvent event) { return false; }
+    // Observe navigation without consuming or replaying any part of the key sequence.
+    public boolean key(KeyEvent event) {
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_BACK:
+                openAfter = SystemClock.uptimeMillis() + 800;
+                ui.removeCallbacks(refreshBadge);
+                if (showing && event.getAction() == KeyEvent.ACTION_UP)
+                    ui.postDelayed(refreshBadge, 280);
+                break;
+        }
+        return false;
+    }
 
     private static final String STATE =
         "(()=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
@@ -82,8 +111,24 @@ public final class ShieldHdr {
             session = Long.toHexString(System.nanoTime());
             request("hdr", new Bundle());
         }
-        if (!opened) return;
-        fit();
+        // Only a new decoder waits for the remote to settle. An active one keeps
+        // following the player's clock through menu navigation, pauses and seeks.
+        if (!opened) {
+            if (!playing || pending == null || SystemClock.uptimeMillis() < openAfter) return;
+            if (layer == null) {
+                createLayer(pending.getInt("width"), pending.getInt("height"));
+                return;
+            }
+            SurfaceHolder holder = layer.getHolder();
+            if (!holder.getSurface().isValid()) return;
+            Bundle data = new Bundle();
+            data.putParcelable("surface", holder.getSurface());
+            data.putInt("width", pending.getInt("width"));
+            data.putInt("height", pending.getInt("height"));
+            request("open", data);
+            pending = null;
+            opened = true;
+        }
         Bundle args = new Bundle();
         args.putLong("sample", SystemClock.elapsedRealtime());
         args.putLong("ms", Long.parseLong(parts[1]));
@@ -116,11 +161,11 @@ public final class ShieldHdr {
                 if (result == null) { clear(); return; }
                 if (result.getBoolean("failed")) { clear(); return; }
                 if (method.equals("hdr") && result.getBoolean("hdr")) {
-                    createLayer(result.getInt("height"), result.getInt("fps"));
+                    pending = result;
                 } else if (method.equals("sync")) {
                     String next = result.getString("label", "");
                     if (!next.equals(label)) {
-                        if (!next.isEmpty() && !showing) swap(true);
+                        if (!next.isEmpty() && !showing && !swap(true)) { clear(); return; }
                         if (next.isEmpty() && showing) { clear(); return; }
                         label = next;
                         quality();
@@ -130,52 +175,53 @@ public final class ShieldHdr {
         });
     }
 
-    // Change both video layers in one compositor transaction. The original
-    // layer keeps its decoder and can resume immediately on plugin failure.
-    private void swap(boolean hdr) {
-        if (layer == null || !(source instanceof SurfaceView)) return;
-        SurfaceControl original = ((SurfaceView)source).getSurfaceControl();
+    // Keep Cobalt's video visible underneath the opaque HDR frames. The web UI
+    // owns the window surface and stays in its original color mode throughout.
+    private boolean swap(boolean hdr) {
+        if (layer == null || (hdr && (source == null || !source.isAttachedToWindow()
+                || !source.getHolder().getSurface().isValid()))) return false;
         SurfaceControl replacement = layer.getSurfaceControl();
+        if (replacement == null || !replacement.isValid()) return false;
         try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
-            if (original != null && original.isValid()) tx.setAlpha(original, hdr ? 0f : 1f);
-            if (replacement != null && replacement.isValid()) tx.setAlpha(replacement, hdr ? 1f : 0f);
-            tx.apply();
-            if (hdr && !showing) host.getWindow().setColorMode(android.content.pm.ActivityInfo.COLOR_MODE_HDR);
-            if (!hdr && showing) host.getWindow().setColorMode(android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT);
+            tx.setAlpha(replacement, hdr ? 1f : 0f).apply();
             showing = hdr;
+            return true;
+        } catch (IllegalArgumentException | IllegalStateException unavailable) {
+            Log.w("ShieldHDR", "Video layer unavailable");
+            return false;
         }
     }
 
-    private void createLayer(int height, int fps) {
-        if (android.os.Build.VERSION.SDK_INT < 30) return;
+    private void createLayer(int width, int height) {
         FrameLayout root = host.findViewById(android.R.id.content);
-        if (root == null || height <= 0) return;
+        if (android.os.Build.VERSION.SDK_INT < 30 || root == null || height <= 0) {
+            clear();
+            return;
+        }
         for (int i=0; i<root.getChildCount(); i++) {
             View child = root.getChildAt(i);
-            if (child instanceof SurfaceView) { source = child; break; }
+            if (child instanceof SurfaceView) { source = (SurfaceView)child; break; }
         }
-        if (source == null) { Log.i("ShieldHDR", "No video layer"); return; }
+        if (source == null) { clear(); return; }
         final SurfaceView output = new SurfaceView(host);
         layer = output;
+        source.addOnLayoutChangeListener(layout);
+        source.addOnAttachStateChangeListener(attachment);
         output.setZOrderMediaOverlay(true);
         output.setFocusable(false);
         output.setClickable(false);
         SurfaceHolder holder = output.getHolder();
-        int h = Math.min(height, host.getWindowManager().getDefaultDisplay().getMode().getPhysicalHeight());
-        final int bufferH = h;
-        final int bufferW = (h*16/9 + 1) & ~1;
+        output.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        final int bufferH = Math.min(height, host.getWindowManager().getDefaultDisplay().getMode().getPhysicalHeight());
+        final int bufferW = width > 0 ? width * bufferH / height : (bufferH*16/9 + 1) & ~1;
+        pending.putInt("width", bufferW);
+        pending.putInt("height", bufferH);
         holder.setFormat(PixelFormat.RGBA_1010102);
         holder.setFixedSize(bufferW, bufferH);
         holder.addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 if (layer != output) return;
-                swap(false);
-                Bundle data = new Bundle();
-                data.putParcelable("surface", holder.getSurface());
-                data.putInt("width", bufferW);
-                data.putInt("height", bufferH);
-                request("open", data);
-                opened = true;
+                if (!swap(false)) ui.post(() -> { if (layer == output) clear(); });
             }
             @Override public void surfaceChanged(SurfaceHolder h,int fmt,int w,int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder h) {
@@ -197,26 +243,42 @@ public final class ShieldHdr {
         }
     }
 
+    // Refresh on input idle and label changes only. A pseudo-element keeps the
+    // original text, node order and focus targets intact when YouTube recycles rows.
     private void quality() {
         WebContents page = host.getActiveWebContents();
         if (page == null || !label.matches("[0-9a-zA-Z .-]*")) return;
-        page.evaluateJavaScript("(()=>{window.__shieldLabel='"+label+"';"+
-            "if(window.__shieldHook)return;"+
-            "window.__shieldHook=setInterval(()=>{let a=window.__shieldLabel;"+
-            "document.querySelectorAll('[data-shield-hdr]').forEach(e=>{if(!a)e.remove();else if(e.textContent!=' · '+a)e.textContent=' · '+a});"+
-            "if(!a){clearInterval(window.__shieldHook);window.__shieldHook=0;return;}const t=document.createTreeWalker(document.body,4);let n;while(n=t.nextNode()){if(n.nodeValue.trim()!='Quality')continue;let e=n.parentElement;"+
-            "if(!e||e.querySelector('[data-shield-hdr]')||!e.offsetWidth)continue;"+
-            "let s=document.createElement('span');s.dataset.shieldHdr='';s.textContent=' · '+a;e.appendChild(s);"+
-            "}},650)})()", null);
+        page.evaluateJavaScript("(()=>{const a='"+label+"',attr='data-shield-hdr';"+
+            "let style=document.getElementById('shield-hdr-style');"+
+            "const old=document.querySelector('[data-shield-hdr]');"+
+            "if(old&&(!a||old.textContent.trim()!=='Quality'))old.removeAttribute(attr);"+
+            "if(!a){style?.remove();return;}"+
+            "const menus=document.querySelectorAll('ytlr-side-panel,ytlr-settings-menu,ytlr-menu,"+
+            "ytlr-dialog,[role=dialog],[role=menu],[role=menuitem],[role=listbox],.zylon-focus');"+
+            "for(const menu of menus){const t=document.createTreeWalker(menu,4);let n;"+
+            "while(n=t.nextNode()){if(n.nodeValue.trim()!=='Quality')continue;const e=n.parentElement;"+
+            "if(!e||e.closest('[aria-hidden=true]'))continue;"+
+            "if(!style){style=document.createElement('style');style.id='shield-hdr-style';"+
+            "style.textContent='[data-shield-hdr]::after{content:attr(data-shield-hdr);pointer-events:none}';"+
+            "document.head.appendChild(style)}"+
+            "if(old&&old!==e)old.removeAttribute(attr);"+
+            "if(e.getAttribute(attr)!==' · '+a)e.setAttribute(attr,' · '+a);return;}}})()", null);
     }
 
     private void clear() {
         epoch++;
         if (!session.isEmpty()) request("close", new Bundle());
         session = "";
+        pending = null;
         opened = false;
+        ui.removeCallbacks(refreshBadge);
         if (showing) swap(false);
-        source = null;
+        showing = false;
+        if (source != null) {
+            source.removeOnLayoutChangeListener(layout);
+            source.removeOnAttachStateChangeListener(attachment);
+            source = null;
+        }
         if (!label.isEmpty()) { label = ""; quality(); }
         if (layer != null) {
             SurfaceView old = layer;
