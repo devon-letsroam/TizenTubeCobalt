@@ -112,8 +112,8 @@ test('Every proven adaptive size retains its original limits and the browser can
 test('Do not turn incomplete, contradictory or unsupported queries into acceptance', () => {
   const {MS,start,calls} = fixture(t=>typeof t==='string' && t.includes('"vp9"'));
   start();
-  for (const bad of [type.replace('02.51','02.41'), type.replace('16.09','18.09'),
-      type.replace('.00"', '.01"'),type.replace('.10.01','.10.00'),
+  for (const bad of [type.replace('02.51','02.61'), type.replace('16.09','18.09'),
+      type.replace('.00"', '.01"'),type.replace('.10.01','.10.02'),
       type.replace('10.01.09.16.09.00','10'),type.replace('webm','mp4'),
       type.replace('codecs=', 'codecs=='),type.replace('.00"', '.00,"'),
       ...['width=3840','height=2160','width=3840;height=1080','width=7680;height=4320',
@@ -180,5 +180,17 @@ test('a frozen extension property cannot keep type negotiation active on SDR or 
     assert.deepEqual(s.saved(),s.native);
     assert.equal(s.start(),false);
     assert.equal(s.events.size,0);
+  }
+});
+
+test('PQ uses the same decoder at different VP9 levels with both supported 4:2:0 signals',()=>{
+  const s = fixture();
+  s.start();
+  for (const level of ['31','40','41','50','51']) {
+    for (const chroma of ['00','01']) {
+      const t = type.replace('02.51.10.01', '02.'+level+'.10.'+chroma);
+      assert.equal(s.MS.isTypeSupported(t), true);
+      assert.equal(new s.MS().addSourceBuffer(t).type, generic);
+    }
   }
 });

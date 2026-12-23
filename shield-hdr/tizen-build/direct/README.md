@@ -1,55 +1,16 @@
-# Optional Cobalt clear VP9 adapter
+# Cobalt direct VP9 HDR playback
 
-The normal refresh keeps the stock codec bridge. For a separate review build, run
-`python3 refresh.py --direct-vp9` from `tizen-build`. A new upstream version or a
-change to the pinned 2.0.3 ARM bridge requires review. Use a fresh normal refresh
-to remove this adapter. Rebuilding an already patched review folder keeps it.
+Run `python3 refresh.py` from `tizen-build` to build the single-stream host. The refresh checks the official 2.0.3 ARM media bridge and stops on an unfamiliar version or mismatched method. Update the pinned integration only after reviewing a new upstream build. The controller in `single/ShieldHdr.java` replaces the earlier overlay hook in the packaged host.
 
-Cobalt still chooses the stream, audio, playback clock and controls. Only an existing
-clear, untunneled VP9 selection with both BT.2020 and PQ metadata can open the
-signature-matched companion. The HDR preference is checked at codec creation.
-With this flag alone, the adapter creates no streams and leaves the browser's
-capability queries untouched. It cannot make a source offer HDR. Initial setup failure returns control to the stock
-factory. Once started, decoder errors go to Cobalt's normal error callback.
+## Media path
 
-`ShieldDirect.isActive()` covers the session, including seeks.
-`ShieldDirect.hasPicture()` becomes true after a successful submission to the
-surface. Flush, failure and release clear it. Neither indicates panel HDR mode
-or a measured frame rate.
+The local signed companion answers a capability query without starting a player. The activity requires a 3840×2160 HDR10 output at 59.9–60.1 Hz. On the top-level YouTube TV page, the extension allows supported clear WebM queries for 10-bit limited-range VP9 profile 2, 4:2:0 BT.2020 PQ. It checks native support for the equivalent generic VP9 container. It preserves the original WebM initialization segment, color metadata, compressed packets, audio and browser controls. Unsupported, encrypted and conflicting formats keep the platform behavior. If YouTube made its capability choices before the extension loaded, or supplies SDR only, the player may stay in SDR.
 
-The stock host treats the missing adapter as inactive. When the review build
-detects a native HDR session it cancels any pending second stream and closes
-the extra layer. The menu shows **Starting HDR** until the first submitted
-picture. Selecting SDR saves the preference for the next video. Changing
-the current decoder midstream would interrupt Cobalt's audio clock. In the
-stock build, choosing SDR closes the extra video layer immediately.
+The codec factory accepts only explicitly signaled PQ, BT.2020, clear, untunneled VP9. The companion validates actual keyframe dimensions and bit depth. Reconstructed images stay in the decoder process. Cobalt releases them against its audio clock. The host marks HDR active only on a successful picture submission. Flush, error and close reset that signal. A display submission cannot establish final HDMI output or the TV's highlight rendering.
 
-This adapter is experimental. The protocol tests below exercise the method
-hooks, transport and state transitions. They cannot establish whether a
-particular Cobalt release will select the format in a YouTube session. Use
-the default build for playback until stream selection, seeking and visible
-HDR output have been verified on the target device.
+The codec follows Cobalt's selected track. Direct mode supports the tested landscape dimensions up to 3840×2160. Portrait playback and numbered live sources from the earlier independent player require separate verification in Cobalt. No external resolver is used as a fallback. Selecting SDR disables the extension for subsequent selections. The current codec remains intact until Cobalt changes it.
 
-## Optional WebM negotiation
-
-For a second review build use `python3 refresh.py --direct-vp9 --webm-pq`.
-This requires both flags, the pinned Cobalt release and a companion that
-reports successful Vulkan preparation. The activity checks that the physical
-display is on, is at least 3840×2160 at 59.9–60.1 Hz and reports HDR10. The
-checks run off the UI thread. The codec factory checks the output mode and
-decoder again before opening.
-
-On the top-level YouTube TV page only, `webm.js` extends MediaSource for
-`video/webm` with the exact codec `vp09.02.51.10.01.09.16.09.00`. It requires
-a rejection for this type and native acceptance of the equivalent generic
-VP9 WebM type. Explicit dimensions must be one of the supported frame sizes.
-It rejects queries above 60 fps or 42 Mb/s. It can retry a rejected
-`addSourceBuffer` or `changeType` with the generic container label.
-The browser still receives the original initialization segment, color
-metadata and compressed frames. Video selection, requests, login and audio
-stay with Cobalt. The extension stops on page exit, SDR selection or an
-encrypted-media event. It cannot decode protected content. It does not
-change capability checks that ran before installation.
+## Earlier test results
 
 A private offline test used Cobalt's 32-bit WebContents and MediaSource
 on a Shield with the 64-bit companion. The fixture restricted the script to

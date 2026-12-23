@@ -45,12 +45,12 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
     // The WebM review build registers this before adding format support.
     // An ordinary direct-only build leaves Cobalt's negotiation untouched.
     static volatile java.util.function.BooleanSupplier pqDisplay;
-    static boolean prepared(Context ctx) throws RemoteException {
+    static boolean supported(Context ctx) throws RemoteException {
         java.util.function.BooleanSupplier screen = pqDisplay;
         if (screen == null || !screen.getAsBoolean() || verifiedUid(ctx) < 0 ||
                 !ctx.getSharedPreferences("shield-video", 0).getBoolean("prefer-hdr", true)) return false;
-        Bundle result = call(ctx, "codecSupport", null);
-        return result != null && result.getBoolean("available") && result.getBoolean("prepared");
+        Bundle info = call(ctx, "codecInfo", null);
+        return info != null && info.getBoolean("singleStream") && info.getBoolean("available");
     }
 
     private static final AtomicInteger active = new AtomicInteger();
@@ -110,7 +110,9 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             Bundle support = call(ctx, "codecSupport", null);
             if (support == null || !support.getBoolean("available")) return null;
             java.util.function.BooleanSupplier screen = pqDisplay;
-            if (screen != null && (!screen.getAsBoolean() || !support.getBoolean("prepared"))) return null;
+            // Only this verified clear PQ codec is allowed to start shader compilation.
+            // The decoder thread joins preparation before it consumes the first keyframe.
+            if (screen != null && !screen.getAsBoolean()) return null;
             MediaCodecBridge bridge = new MediaCodecBridge(nativePtr, null, NAME, -1, events, true);
             direct = new ShieldDirect(bridge, uid);
             bridge.mShieldDirect = direct;
@@ -118,6 +120,7 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             MediaCodecOutputTracker.get().register(bridge);
             registered = true;
             started = direct.start();
+            if (started) Log.i(TAG, "Cobalt single-stream VP9 PQ codec started");
             return started ? bridge : null;
         } catch (Exception | LinkageError e) {
             Log.w(TAG, "Direct setup unavailable, continuing with Cobalt", e);

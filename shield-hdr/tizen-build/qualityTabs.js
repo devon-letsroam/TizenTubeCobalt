@@ -55,6 +55,14 @@
       overlaySectionRenderer: { overlay: { overlayTwoPanelRenderer }, dismissalCommand: back() }
     }}};
   }
+  function hdrLabel(original) {
+    if (!nativeCodec || playing !== 'HDR' || /\bHDR(?:10)?\b/i.test(text(original))) return original;
+    if (!original || typeof original.simpleText === 'string') {
+      return { ...original, simpleText: (text(original).trim() + ' HDR').trim() };
+    }
+    if (Array.isArray(original.runs)) return { ...original, runs: [...original.runs, {text:' HDR'}] };
+    return original;
+  }
   function settings(items, node) {
     const links = items.map(item => item?.compactLinkRenderer);
     if (links.some(link => link?.serviceEndpoint?.openPopupAction?.uniqueId === rangeId)) return node;
@@ -70,6 +78,11 @@
     if (sourceSize && link && (!link.subtitle || typeof link.subtitle.simpleText === 'string')) {
       rows[quality] = { ...items[quality], compactLinkRenderer: { ...link,
         subtitle: { ...link.subtitle, simpleText: sourceSize + ' HDR' } } };
+    }
+    if (nativeCodec && playing === 'HDR' && link) {
+      const subtitle = hdrLabel(link.subtitle);
+      if (subtitle !== link.subtitle) rows[quality] = { ...items[quality],
+        compactLinkRenderer: { ...link, subtitle } };
     }
     const row = { compactLinkRenderer: {
       title: { simpleText: 'HDR / SDR' }, subtitle: { simpleText: status() },
@@ -130,7 +143,15 @@
     });
     if (!hasQualityAction && !(hasSize && (/quality/i.test(id) || /^\s*(?:video )?quality\s*$/i.test(header)))) return command;
     // Copy only the popup path. Preserve each stock item, tracking field and endpoint.
-    node = { ...node, items: [...items, choice('HDR'), choice('SDR')] };
+    // Focus can move to any row. Only the checked entry represents actual playback.
+    const choices = nativeCodec && playing === 'HDR' ? items.map(item => {
+      const link = item?.compactLinkRenderer;
+      if (!link?.title || !(link.secondaryIcon?.iconType === 'RADIO_BUTTON_CHECKED' ||
+          link.secondaryIcon?.iconType === 'CHECK' || link.selected === true)) return item;
+      const title = hdrLabel(link.title);
+      return title === link.title ? item : { ...item, compactLinkRenderer: { ...link, title } };
+    }) : items;
+    node = { ...node, items: [...choices, choice('HDR'), choice('SDR')] };
     if (header && !h.subtitle && !h.image && !h.style && !h.tabs && !h.buttons) {
       parents[panelIndex] = { ...panel, header: { ...panel.header, overlayPanelHeaderRenderer:
         { ...h, subtitle: { simpleText: status() } } } };

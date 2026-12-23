@@ -353,3 +353,24 @@ test('navigation beats a delayed host reply and never replaces another extension
   assert.equal(h.owner.resolveCommand,later);
   h.send(stock);assert.equal(h.last.cmd,stock);
 });
+
+test('native HDR labels only the active picture and a checked quality without changing focus',()=>{
+  const h=host(),cmd=menu(),original=panel(cmd),settings=playback();
+  const picked=original.items[2].compactLinkRenderer;
+  picked.secondaryIcon={iconType:'RADIO_BUTTON_CHECKED'};
+  panel(settings).items[0].compactLinkRenderer.subtitle={simpleText:'Auto (1440p60)'};
+  h.sync(true,null,false,true);h.send(cmd);
+  assert.equal(h.rows[2],original.items[2]);
+  h.sync(true,true,false,true);h.send(cmd);
+  const cached=h.last.cmd,active=h.rows[2].compactLinkRenderer;
+  assert.equal(active.title.runs.map(x=>x.text).join(''),'1440p60 HDR');
+  assert.equal(h.focus,1);assert.equal(h.rows[1],original.items[1]);
+  assert.equal(active.serviceEndpoint,picked.serviceEndpoint);
+  h.send(settings);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Auto (1440p60) HDR');
+  h.sync(true,false,false,true);h.send(cached);
+  assert.equal(h.rows[2],original.items[2]);
+  picked.title={simpleText:'1440p60 HDR'};
+  h.sync(true,true,false,true);h.send(cmd);
+  assert.equal(h.rows[2],original.items[2]);
+});

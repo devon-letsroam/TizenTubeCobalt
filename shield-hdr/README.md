@@ -1,26 +1,14 @@
 # Shield HDR for TizenTube Cobalt
 
-The Android fork keeps Cobalt's playback controls, audio, captions and timeline. The separate HDR Tube package checks the current public YouTube video and draws video into a second Android surface. Both apps must be signed with the same local key. The decoder receives a video ID and playback timing, without YouTube account credentials. This requires an additional media stream and extra bandwidth.
+The signed Android fork uses one Cobalt player. Cobalt requests the media, drives its audio clock and owns captions, controls and quality selection. For an eligible clear HDR track, Cobalt sends compressed video packets to the 64-bit Tegra decoder through shared memory. The decoder renders onto the video surface Cobalt supplies. No second player, media request or host login is needed by the decoder. The two APKs must have the same signer.
 
 ## Choose HDR or SDR
 
-In **TizenTube HDR**, the regular playback menu stays in place on SDR videos. When the companion finds an eligible HDR source, open playback settings and choose **HDR / SDR**. The plugin appends the same two choices below the existing resolutions in supported Quality menus. Each original resolution keeps its index, action and focus behavior. Back and remote keys still belong to Cobalt.
+Use **TizenTube HDR** with a 4K HDR10 display at 59.94 or 60 Hz. A small WebM capability extension runs in the YouTube TV document. A local capability check loads the decoder library. The GPU and per-video buffers open only for a confirmed VP9 PQ selection. Ordinary SDR uses Cobalt's codec.
 
-The checkmark shows the saved preference. **Playing now** identifies the active picture. While the player prepares HDR, you may still see SDR. Once a synchronized HDR picture is ready, a supported Quality row shows its source size and nominal frame rate, such as **2160p60 HDR**. Use frame timing to measure actual playback speed. Choosing SDR closes the extra video layer. Choosing HDR retries this video after a fallback. The preference carries across videos.
+After a confirmed picture, supported playback settings display **HDR** beside Quality. In a recognized Quality list, only an explicitly checked row can gain this label. Existing HDR labels are preserved. An offered resolution or a video title alone cannot confirm HDR. The **HDR / SDR** preference controls the next decoder selection. It does not interrupt the current audio clock.
 
-The default build listens for navigation and media events. A watch page or Shorts route may need a brief position check and a background metadata lookup to identify HDR. Browsing and ordinary SDR playback have no recurring JavaScript checks, custom menu, extra video surface or shader startup. The plugin removes its menu hook on exit. Unknown popup formats keep their original commands. The companion cannot access Cobalt’s login. If the separate stream needs authentication, Cobalt keeps playing its own stream.
-
-Run `node --test qualityTabs.test.cjs rangeState.test.cjs` from `tizen-build` to exercise the menu commands.
-
-To exercise the Android hook with Robolectric, run this after building the player.
-
-```sh
-cd shield-hdr/player
-./gradlew -I ../tizen-build/tests/bridge.init.gradle -Dshield.bridge="$PWD/../tizen-build" \
-  :app:testDebugUnitTest --tests dev.cobalt.coat.BridgeLifecycleTest
-```
-
-The lifecycle checks cover key handling, SDR inactivity, source changes, missing page callbacks, stale decoder signals and surface recovery. The Shield ran 432 combinations of settings commands with a saved TizenTube resolver in Cobalt. A further 1,160 paired menu cases across three runs checked command targets and focus, including when both extensions are present. These tests use local fixtures. Verify the current YouTube layout on the target device after updates.
+YouTube still decides which tracks to offer. Select 2160p60 when available. The adaptive player can start lower or change resolution. The fork cannot force YouTube to offer a particular track. See [direct playback](tizen-build/direct/README.md) for limitations and protocol tests. Run `node --test qualityTabs.test.cjs direct/tests/webm.test.cjs` inside `tizen-build` for the menu and capability checks.
 
 ## Build locally
 
@@ -37,28 +25,11 @@ Re-run the host refresh tool for new Cobalt releases. It checks the APK signer, 
 
 The packaged [Tegra decoder](tegra) handles 10-bit VP9 profile 2 with limited-range BT.2020 PQ on a 64-bit Shield, up to 3840×2160 landscape or 2160×3840 portrait. The tested NVIDIA VP9 hardware decoder rejected profile 2. FFmpeg reads the compressed tiles on the CPU and prepares prediction and residual data. Vulkan reconstructs reference pictures, filters edges and draws the final image directly to an RGB10A2 swapchain. Specialized GPU programs handle common single-reference motion blocks and stationary pairs. The CPU can pack all three planes of eligible skipped squares together. The filter skips unchanged pixels and can process isolated edge intersections independently. The app checks the buffer format and BT.2020 PQ dataspace and passes through available mastering and light-level metadata. Highlight detail depends on the supplied video and the TV’s tone mapping. There is no Dolby Vision conversion or SDR-to-HDR effect.
 
-Cobalt keeps its original picture, audio and timeline during startup. A supported HDR track lets the companion prepare GPU programs while the playlist loads. The private cache is checked against the device and driver. An update can reuse compatible programs. A cache miss triggers a rebuild. The player releases per-video buffers on close.
+The signed host uses [the single-player controller](tizen-build/direct/single/ShieldHdr.java). The earlier overlay controller and companion transport experiments in the tree are excluded from the refreshed host. Their timing and resolution rules do not apply to direct playback.
 
-For eligible indexed sources or a verified HLS opening segment, the decoder can prepare frame zero while Cobalt is still loading. At 4K it reserves eleven pictures in parallel with command setup. At most two reconstructions can queue ahead of the HDR draw. The renderer can submit up to 87 ms early while preserving Cobalt’s display timestamp. Its 90 ms window holds up to six 60 Hz pictures. A cold start may skip final RGB draws for up to 3.3 seconds on the hidden layer while still decoding every reference. After that refill, the player requires a fresh timing sample and at least four queued pictures. The first verified picture prompts an immediate clock check. Changing the video or leaving playback invalidates that signal.
+## Single-player offline measurements
 
-- Recordings require an actual 3840×2160 HDR track and 4K display by default. For matching 59.94 or 60 fps VP9 HLS, the player can decode from a nearby keyframe while hidden, then join the current segment. If it falls behind, it can try the next boundary. The player checks picture timing against Cobalt before switching the visible layer. A brief pause holds the picture without a keyframe jump. After a seek, a short decode from the preceding keyframe can avoid waiting for the next segment. Small timing changes adjust the picture clock gradually. The initial handoff has an 18-second active playback budget across recording retries. Indexed DASH is available if the playlist is missing or startup fails.
-- Shorts on an explicit Shorts route use the highest indexed HDR resolution within the configured cap and 4K pixel budget. Portrait and square sources keep their orientation and aspect ratio. If several players are present the hook waits for one unambiguous active video. The TV app must expose an identifiable Shorts route and an accessible HDR track.
-- Live playback selects the highest available resolution up to 2160p. It looks for HDR at that resolution. Numbered WebM segments follow the broadcast clock, including a possible partial first segment. At the beginning of a complete five-second 4K60 segment, the player can start decoding from its keyframe and catch up while hidden. This requires normal speed, a confirmed PQ track and a segment behind the live edge. If the start is too late or the segment is unavailable, the next suitable keyframe remains the fallback. If the time and segment number on a long-running broadcast have drifted apart by more than a segment, the player anchors a recent window of up to 15 minutes to the server clock. Seeking before that window returns playback to Cobalt. The Tegra path also handles native 1440p and 1080p PQ broadcasts. For live playback those sizes apply when the broadcast has no higher supported resolution. A new signed URL can replace a stale one only when the track and sequence timing still match. When the live buffer is low, the loader can read ahead by one published segment, keeping about 8 MiB at most in memory for this request. Pausing releases this pending download. The HLS fallback follows its own live edge.
-- When HDR cannot stay synchronized, Cobalt's adaptive stream remains available. A live interruption or replaced video surface can trigger a retry. Each HDR status belongs to one playback session so a late response cannot reveal another video's surface. A quality label or HDMI mode alone cannot establish the source size, display cadence or final TV tone mapping.
-- The optional experimental detail setting in HDR Tube combines hardware-decoded 4K SDR and 720p PQ. It is disabled by default and excluded from the results below.
-
-## Current offline results
-
-On a Shield TV Pro with the TV asleep, ten local playbacks ran alongside 4K SDR hardware decoding and simulated menu activity. Across the ten runs, all 22,639 measured HDR frames met the offscreen deadlines after the layers switched. The sources ran at 59.94 or 60 fps. This test uses local media with test PQ metadata and a simulated browser clock. It excludes YouTube requests, HDMI switching, TV processing and real remote navigation. It counts only frames after the player declares HDR ready. Startup can still include skipped draws on the hidden layer.
-
-| Input | Resolution | Time to HDR | Frames on time |
-| --- | --- | --- | --- |
-| Two recordings | 2160p | 369 and 831 ms | 6,054 |
-| Two stress clips | 2160p | 1,102 and 2,798 ms | 5,946 |
-| Numbered live replays | 1080p, 1440p, 2160p | 1,424, 2,934 and 2,864 ms | 4,667 |
-| Vertical clips | 1080p, 1440p, 2160p | 836, 276 and 278 ms | 5,972 |
-
-Times start when the simulated browser starts playing. For live replays and the 1080p vertical clip, the clock ran from session start. Live startup depends on the position of the next usable keyframe. These measurements describe individual runs.
+A Shield TV Pro running Cobalt with local 4K VP9 profile 2 WebM and an Opus track submitted every picture in three runs. The private test display used a simulated PCM output clock because HDMI was asleep. The decoder had already prepared its shaders. Play to first ready picture took 522, 472 and 357 ms. The three clips ran at 60, 59.94 and 60 fps. Each missed two startup deadlines. The strict whole-run check failed, even though every GPU deadline after the first 96 pictures was met in this set. These runs exclude YouTube loading, HDMI negotiation, actual speaker output and the TV's tone mapping.
 
 ## Verify the packaged decoder
 
@@ -68,7 +39,7 @@ For actual playback use `adb logcat -s ShieldHDR:I HDRTube:W` to check source, d
 
 On the Shield TV Pro, all 424 visible YUV frame checksums across two 4K recordings, one 1440p live capture and two synthetic stress clips matched the CPU reference. The PQ shader matched a separate RGB reference across all 2,963,865,600 pixels in those frames and 18 synthetic 4K test patterns, including near-ties, neutrals and saturated colors. These checks sample the image before TV processing.
 
-### Earlier timing checks
+### Earlier timing checks and experimental paths
 
 In a separate timed decoder test, a 32-bit client passed compressed VP9 packets to the signed 64-bit companion via shared memory. The harder 4K clip repeated for 1,800 frames at 60 Hz with a simulated audio clock and 25 ms of advance notice. All 1,800 RGB10A2 buffers met their target using the GPU completion fences. See [the clock test](tegra/clock-test/README.md) to repeat it. The test excludes YouTube, audio, SurfaceFlinger composition and HDMI. With the display initialization change, a second cold start met all 2,400 deadlines and took 597 ms to reach the first acquired buffer. Synthetic stress clips have produced occasional late frames, even at an average of 60 fps. For example, at 25 ms of advance notice the grain clip missed 5 of 1,944 targets by up to 2.36 ms in one run.
 

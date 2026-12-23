@@ -17,7 +17,7 @@ import org.chromium.content_public.browser.WebContents;
 /** Only packaged by the optional clear WebM review build. */
 public final class ShieldWebm implements BiConsumer<WebContents, Boolean> {
     private static final String STOP = "window.__shieldWebm?.stop()";
-    private static final String PROBE = "!!(window.__shieldWebm || window.__shieldEncrypted)";
+    private static final String COUNTS = "window.__shieldWebm?.counts?.()";
     private final Context context;
     private final Executor worker;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -58,6 +58,26 @@ public final class ShieldWebm implements BiConsumer<WebContents, Boolean> {
         catch (RuntimeException ignored) { /* The old page has already closed. */ }
     }
 
+    public boolean installed() { return installed; }
+
+    // One diagnostic when playback starts. Never read the title, URL, credentials or timestamps.
+    public void playbackStarted() {
+        if (!installed || owner == null) return;
+        int ticket = epoch;
+        try {
+            owner.evaluateJavaScript(COUNTS, value -> {
+                if (ticket != epoch || value == null || !value.matches("\"[0-9]{1,8}(,[0-9]{1,8}){3}\"")) return;
+                android.util.Log.i("ShieldHDR", "WebM PQ checks,accepted,buffers,other=" + value);
+            });
+        } catch (RuntimeException closed) { /* The document may have closed. */ }
+    }
+    public void documentChanged() {
+        // Page commits can reuse a WebContents whose previous document was instrumented.
+        ++epoch;
+        pending = installed = false;
+        next = 0;
+    }
+
     @Override public void accept(WebContents page, Boolean enabled) {
         if (owner != page || !Boolean.TRUE.equals(enabled)) {
             ++epoch;
@@ -67,13 +87,13 @@ public final class ShieldWebm implements BiConsumer<WebContents, Boolean> {
             startupUntil = owner == null ? 0 : SystemClock.uptimeMillis() + 2200;
             next = 0;
         }
-        if (owner == null || pending || SystemClock.uptimeMillis() < next) return;
+        if (owner == null || installed || pending || SystemClock.uptimeMillis() < next) return;
         pending = true;
         int ticket = ++epoch;
         worker.execute(() -> {
             String asset = null;
             try {
-                if (ShieldDirect.prepared(context)) {
+                if (ShieldDirect.supported(context)) {
                     if (script == null) {
                         try (InputStream in = context.getAssets().open("shield-webm.js")) {
                             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -98,29 +118,21 @@ public final class ShieldWebm implements BiConsumer<WebContents, Boolean> {
         // Until warm-up completes, the existing fast activity poll can
         // recheck on its next tick. No extra timers or blocking on the UI.
         long now = SystemClock.uptimeMillis();
-        next = now + (asset == null ? (now < startupUntil ? 120 : 2500) : 5000);
+        next = now + (asset == null ? (now < startupUntil ? 120 : 2500) : 0);
         if (asset == null) {
+            android.util.Log.i("ShieldHDR", "WebM inactive, checking display and local decoder on the next event");
             if (installed) stop(page);
             installed = false;
             return;
         }
         try {
-            if (installed) {
-                // A navigation can reuse the same WebContents. Only resend
-                // the script if the current document lost its extension.
-                page.evaluateJavaScript(PROBE, present -> {
-                    if (ticket == epoch && owner == page && installed && "false".equals(present)) {
-                        installed = false;
-                        next = 0;
-                    }
-                });
-                return;
-            }
             installed = true;
             page.evaluateJavaScript(asset, ok -> {
+                if (ticket == epoch && owner == page && "true".equals(ok))
+                    android.util.Log.i("ShieldHDR", "Single-stream WebM negotiation active");
                 if (ticket == epoch && owner == page && !"true".equals(ok)) {
                     installed = false;
-                    next = SystemClock.uptimeMillis() + 1000;
+                    next = SystemClock.uptimeMillis() + 120;
                 }
             });
         } catch (RuntimeException ignored) { installed = false; }

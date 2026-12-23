@@ -1,4 +1,4 @@
-// Optional clear PQ WebM extension for the verified Cobalt 2.0.3 decoder.
+// Clear PQ WebM extension for the verified Cobalt 2.0.3 decoder.
 // The activity installs this only after checking both the running HDMI mode and
 // the signature-matched GPU worker. The browser still selects tracks and keys.
 (function installShieldWebm(w) {
@@ -11,7 +11,10 @@
   if (!MS?.prototype || !SB?.prototype) return false;
   const nativeSupport = MS.isTypeSupported;
   const installed = [];
-  const codec = 'vp09.02.51.10.01.09.16.09.00';
+  // The level can change with the selected resolution. Keep every signal
+  // field explicit, including limited range, 4:2:0, BT.2020 NCL and PQ.
+  const profile = /^codecs="(vp09\.02\.(?:10|11|20|21|30|31|40|41|50|51)\.10\.0[01]\.09\.16\.09\.00)"$/;
+  let queries = 0, accepted = 0, appends = 0, otherPq = 0;
   const sizes = new Map([[3840,2160],[2560,1440],[1920,1080],[1280,720],
     [854,480],[640,360],[426,240],[256,144]]);
   let active = false;
@@ -19,11 +22,17 @@
   function generic(type) {
     // Check the original spelling before the browser parser can discard any
     // conflicting range, rate, bit depth, chroma or transfer fields.
-    if (typeof type !== 'string' || type.length > 320 || !type.includes(codec) ||
+    if (typeof type !== 'string' || type.length > 320 || !type.includes('vp09.02.') ||
         /[^\t\x20-\x7e]/.test(type)) return;
     const [container, codecs, ...params] = type.split(';');
-    if (container.trim() !== 'video/webm' || !codecs ||
-        codecs.trim().replace(/\s*=\s*/, '=') !== 'codecs="' + codec + '"') return;
+    if (container.trim() !== 'video/webm' || !codecs) return;
+    const found = profile.exec(codecs.trim().replace(/\s*=\s*/, '='));
+    if (!found) {
+      if (codecs.includes('.09.16.09.')) ++otherPq;
+      return;
+    }
+    ++queries;
+    const codec = found[1];
     if (params[params.length - 1]?.trim() === '') params.pop();
     const values = Object.create(null);
     for (const param of params) {
@@ -86,15 +95,24 @@
       if (!fallback) throw error;
       // Only the demuxer label changes. The original initialization segment,
       // color metadata and packets reach Cobalt and the checked VP9 decoder.
-      return Reflect.apply(native, this, [fallback]);
+      const value = Reflect.apply(native, this, [fallback]);
+      ++appends;
+      return value;
     }
   };
-  const api = Object.freeze({stop, get active() { return active; }});
+  const api = Object.freeze({stop, get active() { return active; },
+    // Only counters. No media identifiers, page text, URLs or requests.
+    counts: () => [queries, accepted, appends, otherPq].join(',')
+  });
   try {
     if (!clearPage()) return false;
     patch(MS, 'isTypeSupported', native => function isTypeSupported(type) {
       const result = Reflect.apply(native, this, arguments);
-      return arguments.length === 1 && result === false && candidate(type, true) ? true : result;
+      if (arguments.length === 1 && result === false && candidate(type, true)) {
+        ++accepted;
+        return true;
+      }
+      return result;
     });
     patch(MS.prototype, 'addSourceBuffer', retry);
     if ('changeType' in SB.prototype) patch(SB.prototype, 'changeType', retry);

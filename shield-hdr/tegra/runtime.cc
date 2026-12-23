@@ -183,22 +183,30 @@ class Translator : private Programs {
     bool verify,decodeOnly;
     bool trace=getenv("TR_TRACE");
     std::array<Frame,slots> ring;
-    // Eight VP9 reference indices, up to ten Media3 output handles and
+    // Eight VP9 reference indices, up to fourteen Media3 output handles and
     // one image under reconstruction. Extra reference images grow on demand.
-    static constexpr size_t pictureLimit = 8+10+1;
+    static constexpr size_t pictureLimit = 8+14+1;
     std::array<Picture,pictureLimit> pictures;
+#ifdef TEGRA_PLAYER
+    // Start decoding with a small pool. Populate the remaining images while
+    // the first keyframe and the RGB10 output are being prepared. Neither
+    // the display thread nor the decoder waits for the entire pool.
+    static constexpr int initialPictures=6, preparedPictures=16;
+    static_assert(initialPictures < preparedPictures && preparedPictures <= pictureLimit);
+    std::thread allocator;
+    std::atomic<bool> stopAllocation{false};
+    std::mutex creating[preparedPictures-initialPictures];
+    bool unusable[preparedPictures-initialPictures]{};
+#endif
     bool external = false;
     std::array<int,16> ready{};
     unsigned head=0,tail=0;
     std::mutex submitLock;
 #ifdef TEGRA_PLAYER
     int staged=-1; // display thread only
-    double drawMs=0;
     double firstParse=0, firstWait=0, firstSubmit=0;
     int firstShown=0, firstCount=0;
-    unsigned drawSamples=0;
     struct PresentSlot {
-        VkQueryPool query{};
         VkDescriptorSet set{};
         VkCommandBuffer cmd{};
         VkFence fence{};
@@ -292,6 +300,22 @@ class Translator : private Programs {
             vi.format=VK_FORMAT_R16_UNORM;
             VK(vkCreateImageView(dev,&vi,nullptr,&p.normalized));
         }
+    }
+    void preparePicture(int dst) {
+#ifdef TEGRA_PLAYER
+        if (external && w*h==3840*2160 && dst>=initialPictures && dst<preparedPictures) {
+            // A picture can be requested before the background thread gets
+            // to it. Serialize just that index. A partial allocation must
+            // never be presented or mistaken for a complete picture.
+            const int i=dst-initialPictures;
+            std::lock_guard<std::mutex> lock(creating[i]);
+            require(!unusable[i],"picture allocation failed");
+            try { allocate(pictures[dst]); }
+            catch (...) { unusable[i]=true; throw; }
+            return;
+        }
+#endif
+        allocate(pictures[dst]);
     }
     void transition(VkCommandBuffer cmd, Picture& p) {
         if (p.initialized) return;
@@ -966,19 +990,32 @@ public:
         prepare(attached);
 #ifdef TEGRA_PLAYER
         if (external && w*h==3840*2160) {
-            // Reserve the ten queued pictures and the next destination
-            // before playback. Only the caller touches command/descriptor
-            // pools. Workers initialize disjoint images, views and memory.
-            // All must finish before any decode, submission or cleanup.
+            // Only the caller touches command and descriptor pools. The
+            // first workers finish before publishing the decoder. The
+            // remaining images grow in parallel with normal playback.
             std::atomic_uint next{0};
             runWorkers<3>([&](size_t worker) {
                 if (!worker) initSlots();
                 for (;;) {
                     unsigned i=next.fetch_add(1,std::memory_order_relaxed);
-                    if (i>=11) break;
+                    if (i>=initialPictures) break;
                     allocate(pictures[i]);
                 }
             });
+            try {
+                allocator=std::thread([this] {
+                    try {
+                        for (int i=initialPictures;i<preparedPictures;++i) {
+                            if (stopAllocation.load(std::memory_order_relaxed)) break;
+                            preparePicture(i);
+                        }
+                    } catch (...) {
+                        // The decoder reports failure if it needs this image.
+                    }
+                });
+            } catch (const std::system_error&) {
+                // With no extra thread, allocate on the decode path as usual.
+            }
         } else
 #endif
         {
@@ -1016,7 +1053,7 @@ public:
             if (dst==int(pictures.size())) return -1;
         }
         f.destination=dst;
-        allocate(pictures[dst]);
+        preparePicture(dst);
         // On a keyframe without references, these descriptors are unused.
         for (auto& i:f.refs) if (i<0) i=dst;
         tiles=n;
@@ -1165,10 +1202,6 @@ public:
         cp.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         VK(vkCreateCommandPool(dev,&cp,nullptr,&displayPool));
         for (auto& slot : display) {
-            VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            query.queryType=VK_QUERY_TYPE_TIMESTAMP;
-            query.queryCount=2;
-            VK(vkCreateQueryPool(dev,&query,nullptr,&slot.query));
             VkDescriptorSetAllocateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             di.descriptorPool=descriptors;
             di.descriptorSetCount=1;
@@ -1210,14 +1243,6 @@ public:
         if (s.busy) {
             VK(vkWaitForFences(dev,1,&s.fence,VK_TRUE,UINT64_C(350000000)));
             VK(vkResetFences(dev,1,&s.fence));
-            uint64_t t[2];
-            VK(vkGetQueryPoolResults(dev,s.query,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
-            drawMs+=double(t[1]-t[0])*period;
-            if (++drawSamples==60) {
-                __android_log_print(ANDROID_LOG_INFO,"TegraVP9","fragment 60 frames %.3f ms GPU",drawMs/60);
-                drawMs=0;
-                drawSamples=0;
-            }
             s.busy=false;
         }
         VkCommandBufferBeginInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1239,10 +1264,7 @@ public:
         write.descriptorType=types[5];
         write.pImageInfo=&info;
         vkUpdateDescriptorSets(dev,1,&write,0,nullptr);
-        vkCmdResetQueryPool(s.cmd,s.query,0,2);
-        vkCmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.query,0);
         VK(draw.record(s.cmd,s.set,output.view()));
-        vkCmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.query,1);
         output.end(s.cmd);
         VK(vkEndCommandBuffer(s.cmd));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1278,6 +1300,10 @@ public:
         std::fill_n(dpb,8,-1);
     }
     ~Translator() {
+#ifdef TEGRA_PLAYER
+        stopAllocation.store(true,std::memory_order_relaxed);
+        if (allocator.joinable()) allocator.join();
+#endif
         if (!dev) {
             if (instance) vkDestroyInstance(instance,nullptr);
             return;
@@ -1291,7 +1317,6 @@ public:
 #endif
 #ifdef TEGRA_PLAYER
         output.close();
-        for (auto& s:display) if(s.query) vkDestroyQueryPool(dev,s.query,nullptr);
         if (displayPool) vkDestroyCommandPool(dev,displayPool,nullptr);
         for (auto& s:display) if(s.fence) vkDestroyFence(dev,s.fence,nullptr);
 #endif

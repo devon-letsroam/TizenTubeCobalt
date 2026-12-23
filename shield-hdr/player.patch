@@ -4754,10 +4754,10 @@ index 0000000..87af4b9
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..1af0960
+index 0000000..e948c10
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,287 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -4891,6 +4891,12 @@ index 0000000..1af0960
 +  override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
 +    if (callingPackage != "io.gh.reisxd.tizentube.cobalt.hdr") return null
 +    if (method == "warm") return Bundle.EMPTY
++    // A single-stream host checks the local decoder once per document.
++    // Do not start the GPU, open a Surface, or resolve a second video here.
++    if (arg == "1" && method == "codecInfo") return Bundle().apply {
++      putBoolean("available", TegraVp9.supportsDirect())
++      putBoolean("singleStream", true)
++    }
 +    if (arg == "1" && (method == "codecSupport" || method == "codec")) {
 +      TegraVp9.prepare(requireNotNull(context))
 +      val available = TegraVp9.supportsDirect()

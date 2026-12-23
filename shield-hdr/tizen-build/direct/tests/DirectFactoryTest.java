@@ -50,7 +50,11 @@ public class DirectFactoryTest {
             assertEquals("1",arg);
             events.add(method);
             Bundle result = new Bundle();
-            if (method.equals("codecSupport")) {
+            if (method.equals("codecInfo")) {
+                assertNull(data);
+                result.putBoolean("available", available);
+                result.putBoolean("singleStream", true);
+            } else if (method.equals("codecSupport")) {
                 assertNull(data);
                 result.putBoolean("available",available);
                 result.putBoolean("prepared",prepared);
@@ -135,17 +139,18 @@ public class DirectFactoryTest {
         assertTrue(events.isEmpty());
     }
 
-    @Test public void checkPreparedWorkerAndOutputAtProbeAndAtOpen() throws Exception {
-        assertFalse(ShieldDirect.prepared(ctx));
+    @Test public void checkLightweightCapabilityThenStartOnlyOnRealPqCodec() throws Exception {
+        assertFalse(ShieldDirect.supported(ctx));
         ShieldDirect.pqDisplay = () -> false;
-        assertFalse(ShieldDirect.prepared(ctx));
+        assertFalse(ShieldDirect.supported(ctx));
         assertTrue(events.isEmpty());
         ShieldDirect.pqDisplay = () -> true;
         prepared = false;
-        assertFalse(ShieldDirect.prepared(ctx));
-        assertNull(create());
-        prepared = true;
-        assertTrue(ShieldDirect.prepared(ctx));
+        available = false;
+        assertFalse(ShieldDirect.supported(ctx));
+        available = true;
+        assertTrue(ShieldDirect.supported(ctx));
+        assertEquals(Arrays.asList("codecInfo", "codecInfo"),events);
         ShieldDirect.pqDisplay = () -> false;
         assertNull(create());
         assertFalse(events.contains("codec"));
@@ -157,10 +162,10 @@ public class DirectFactoryTest {
     @Test public void webmPreferenceAndSignerBothRequiredBeforeProbing() throws Exception {
         ShieldDirect.pqDisplay = () -> true;
         prefs.edit().putBoolean("prefer-hdr",false).commit();
-        assertFalse(ShieldDirect.prepared(ctx));
+        assertFalse(ShieldDirect.supported(ctx));
         prefs.edit().putBoolean("prefer-hdr",true).commit();
         when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_NO_MATCH);
-        assertFalse(ShieldDirect.prepared(ctx));
+        assertFalse(ShieldDirect.supported(ctx));
         assertTrue(events.isEmpty());
     }
 
