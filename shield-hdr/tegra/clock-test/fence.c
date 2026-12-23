@@ -12,18 +12,23 @@
 
 #ifdef STREAM_TEST
 #define FN(name) JNICALL Java_app_hdrtube_tegra_streamtest_Network_##name
+// Keep every measurement from acquisition through close. Never wrap
+// or silently discard a slow frame from an earlier part of the run.
+enum { LIMIT = 600 * 64 };
 static int latch_us = -1;
 static AImage *previous;
 
-JNIEXPORT void FN(paced)(JNIEnv *env, jclass type, jint lead_us) {
+JNIEXPORT jint FN(paced)(JNIEnv *env, jclass type, jint lead_us) {
     (void)env;
     (void)type;
     latch_us = lead_us;
+    return LIMIT;
 }
 #else
 #define FN(name) JNICALL Java_app_hdrtube_tegra_pqtest_Check_##name
+enum { LIMIT = 12000 };
 #endif
-enum { LIMIT = 12000, STRIDE = 4 };
+enum { STRIDE = 4 };
 enum { BAD_ACQUIRE = -1, TIMEOUT = -2, BAD_FENCE = -3, BAD_BUFFER = -4,
        BAD_LAYOUT = -5, BAD_TIMESTAMP = -6, OVERFLOW = -7 };
 

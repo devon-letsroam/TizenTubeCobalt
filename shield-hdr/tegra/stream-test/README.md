@@ -25,13 +25,15 @@ VIDEO_ID=REPLACE_WITH_PUBLIC_VIDEO_ID
 LIVE_ID=REPLACE_WITH_PUBLIC_LIVE_ID
 adb install --no-incremental -r -t "$APK"
 adb shell am instrument -w -r -e id "$VIDEO_ID" -e begin 45000 -e seconds 40 -e strict 1 "$TEST"
-adb shell am instrument -w -r -e id "$LIVE_ID" -e live 17900 -e seconds 50 -e strict 1 "$TEST"
+adb shell am instrument -w -r -e id "$LIVE_ID" -e live 17900 -e seconds 600 -e strict 1 "$TEST"
+adb shell am instrument -w -r -e id "$VIDEO_ID" -e playAfter 1200 -e seconds 40 -e strict 1 "$TEST"
 adb uninstall app.hdrtube.tegra.streamtest
 ```
 
 Use the 11-character ID only. The final command removes just this test. The APK coexists with the offline test.
 
-- `seconds` sets total run time from source discovery, including startup. Default 40, range 12–160. Pick a recording with enough remaining time.
+- `seconds` sets total run time from source discovery, including startup. Default 40, range 12–600. Pick a recording with enough remaining time. The network reader keeps up to 38,400 complete timestamp records in about 1.2 MiB of native memory. Overflow fails the run and never wraps. The offline test keeps its original limit.
+- `playAfter` simulates a browser buffering at the start of a recording. Set 1–4999 ms to hold position zero from reader setup, then advance at normal speed. Zero is the default and keeps the original discovery clock. This requires a companion reporting preroll support, with `begin`, `live`, `pause` and `seek` left at zero. If the first sync misses the hold, increase it. The report shows handoff time after simulated play. Startup still counts against the total run time and strict mode still measures the entire qualified window.
 - `begin` sets the initial recording position in milliseconds. Numbered live streams use the companion's reported edge minus 17,900 ms by default. Set a positive `live` delay in milliseconds to require that clock explicitly. The edge is a snapshot and can be cached. A stream without a numbered window cannot satisfy an explicit `live` request.
 - `latch` defaults to 3000 µs. The reader retains one preceding image and waits until this far before each requested presentation time before releasing the preceding image. Use 0–15000 or -1 for immediate drain. This models queue pressure.
 - `panel` sets the time in milliseconds to raise the busy-menu flag for 4.5 seconds. No UI is rendered. `pause` freezes the clock for two seconds and `seek` jumps forward 14 seconds at the supplied elapsed milliseconds. These actions default to disabled. Skip `seek` on numbered live streams. Pause and seek gaps stay in the report and require strict mode off.

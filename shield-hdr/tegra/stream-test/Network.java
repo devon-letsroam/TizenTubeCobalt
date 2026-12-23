@@ -13,7 +13,7 @@ import android.view.Surface;
 /** Exercise the signed follower with its real network source and a simulated Cobalt clock. */
 public final class Network extends Instrumentation {
     private static final Uri URI = Uri.parse("content://app.hdrtube.local4k.probe");
-    private static native void paced(int leadUs);
+    private static native int paced(int leadUs);
     private static native Surface reader(int width, int height);
     private static native int completed();
     private static native long[] fences();
@@ -22,8 +22,9 @@ public final class Network extends Instrumentation {
     private final String token = Long.toHexString(System.nanoTime());
     private final StringBuilder report = new StringBuilder();
     private Bundle args;
-    private long start, base;
-    private int duration, pause, seek, panel;
+    private long start;
+    private int duration, panel, playAfter;
+    private PlaybackClock clock;
     private boolean strict;
 
     private static class Failure extends RuntimeException {
@@ -72,15 +73,12 @@ public final class Network extends Instrumentation {
     private long elapsed() { return SystemClock.elapsedRealtime() - start; }
 
     private Bundle sample() {
-        long now = SystemClock.elapsedRealtime(), t = now - start, position = t + base;
-        boolean paused = pause > 0 && t >= pause && t < pause + 2000;
-        if (pause > 0) position -= Math.max(0, Math.min(2000, t - pause));
-        if (seek > 0 && t >= seek) position += 14000;
+        long now = SystemClock.elapsedRealtime(), t = now - start;
         Bundle b = new Bundle();
         b.putString("session", token);
-        b.putLong("ms", position);
+        b.putLong("ms", clock.position(t));
         b.putLong("sample", now);
-        b.putBoolean("playing", !paused);
+        b.putBoolean("playing", clock.playing(t));
         b.putFloat("speed", 1);
         b.putBoolean("menu", panel > 0 && t >= panel && t < panel + 4500);
         return b;
@@ -90,18 +88,21 @@ public final class Network extends Instrumentation {
         require(!Process.is64Bit(), "Expected 32-bit Cobalt");
         String id = args.getString("id", "");
         require(id.matches("[a-zA-Z0-9_-]{11}"), "Supply a public video ID");
-        duration = option("seconds", 40, 12, 160) * 1000;
-        base = option("begin", 0, 0, 86400000);
+        int seconds = option("seconds", PlaybackClock.DEFAULT_SECONDS,
+                PlaybackClock.MIN_SECONDS, PlaybackClock.MAX_SECONDS);
+        duration = seconds * 1000;
+        playAfter = option("playAfter", 0, 0, PlaybackClock.MAX_HOLD_MS);
+        long base = option("begin", 0, 0, 86400000);
         int liveDelay = option("live", 0, 0, 120000);
         int latch = option("latch", 3000, -1, 15000);
-        pause = option("pause", 0, 0, duration - 6000);
-        seek = option("seek", 0, 0, duration - 6000);
+        int pause = option("pause", 0, 0, duration - 6000);
+        int seek = option("seek", 0, 0, duration - 6000);
         panel = option("panel", 0, 0, duration - 5000);
         strict = option("strict", 0, 0, 1) == 1;
         boolean dual = option("dual", 0, 0, 1) == 1;
         require(!strict || (pause == 0 && seek == 0), "Strict checks exclude deliberate interruptions");
         System.loadLibrary("streamcheck");
-        paced(latch);
+        require(PlaybackClock.fits(seconds, paced(latch)), "Native frame trace too small");
         log("Offscreen latchUs=" + latch + " dual=" + dual + " panelMs=" + panel
                 + " pauseMs=" + pause + " seekMs=" + seek);
         try (BackgroundCodec under = dual ? new BackgroundCodec(this) : null;
@@ -126,6 +127,9 @@ public final class Network extends Instrumentation {
                 base = head - liveDelay - elapsed();
                 log("Live delay " + liveDelay + "ms from reported edge");
             }
+            clock = new PlaybackClock(base, pause, seek);
+            require(playAfter == 0 || (head <= 0 && clock.canHold(video.getBoolean("preroll"))),
+                    "playAfter needs a preroll recording at zero without pause or seek");
             if (video.getBoolean("prime")) provider.call("prime", id, sample());
             stream(provider, id, under, w, h);
         }
@@ -140,14 +144,26 @@ public final class Network extends Instrumentation {
         try {
             surface = reader(width, height);
             require(surface != null, "Cannot create image reader");
+            long playAt = clock.hold(elapsed(), playAfter);
+            if (playAfter > 0) {
+                require(playAt + 5000 < duration, "Not enough time after startup");
+                log("Simulated browser play at " + playAt + "ms after holding zero for " + playAfter + "ms");
+            }
             Bundle open = sample();
             open.putInt("width", width);
             open.putInt("height", height);
             open.putParcelable("surface", surface);
             require(provider.call("open", id, open) != null, "Cannot open follower");
+            boolean held = false;
             while (elapsed() < duration) {
                 if (under != null) under.check();
-                Bundle status = provider.call("sync", id, sample());
+                Bundle request = sample();
+                if (playAfter > 0 && !held) {
+                    require(!request.getBoolean("playing") && request.getLong("ms") == 0,
+                            "Missed paused startup sample, increase playAfter");
+                    held = true;
+                }
+                Bundle status = provider.call("sync", id, request);
                 int count = completed();
                 require(count >= 0, "Image reader failure " + count);
                 if (count > 0 && first) {
@@ -159,8 +175,10 @@ public final class Network extends Instrumentation {
                 if (count > 0 && !label.isEmpty()) {
                     require(label.matches("2160p(59|60)? HDR10( test)?"), "Expected 2160p PQ output");
                     if (qualified == 0) {
+                        require(playAfter == 0 || request.getBoolean("playing"), "Qualified before browser play");
                         qualified = System.nanoTime();
                         log("Qualified " + label + " at " + elapsed() + "ms (#" + count + ")");
+                        if (playAfter > 0) log("Handoff " + (elapsed() - playAt) + "ms after browser play");
                     }
                 } else if (qualified != 0) {
                     failed = true;
@@ -170,7 +188,9 @@ public final class Network extends Instrumentation {
                     log("Clock " + elapsed() + "ms count=" + count + " active=" + (qualified != 0));
                     nextLog = elapsed() + 3000;
                 }
-                long wait = Math.min(qualified == 0 ? 90 : 300, duration - elapsed());
+                long t = elapsed();
+                long wait = Math.min(qualified == 0 ? 90 : 300, duration - t);
+                if (t < playAt) wait = Math.min(wait, playAt - t);
                 if (wait > 0) Thread.sleep(wait);
             }
         } finally {
