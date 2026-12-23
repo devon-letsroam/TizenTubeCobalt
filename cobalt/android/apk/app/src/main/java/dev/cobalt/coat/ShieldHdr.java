@@ -34,6 +34,15 @@ public final class ShieldHdr {
     private SurfaceView source;
     private Bundle pending;
     private long openAfter;
+    private long recentInput;
+    private long fastUntil;
+    private long probeAt;
+    private void tickSoon(long delay) {
+        ui.removeCallbacks(tick);
+        if (active) ui.postDelayed(tick, delay);
+    }
+    private long lastRecovery;
+    private String recoveryVideo = "";
     private final Runnable refreshBadge = this::quality;
     private final View.OnLayoutChangeListener layout = (v,l,t,r,b,ol,ot,or,ob) -> fit();
     private final View.OnAttachStateChangeListener attachment = new View.OnAttachStateChangeListener() {
@@ -54,14 +63,24 @@ public final class ShieldHdr {
             if (page != null) page.evaluateJavaScript(STATE, value -> {
                 if (active && seq == epoch) update(value);
             });
-            ui.postDelayed(this, layer == null ? 850 : 300);
+            long now = SystemClock.uptimeMillis();
+            boolean starting = !showing && (opened || (pending != null && now - probeAt < 5000));
+            ui.postDelayed(this, starting ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
         }
     };
     public ShieldHdr(CobaltActivity host) { this.host = host; }
     public void resume() {
+        if (active) return; // A translucent settings panel only took focus.
         active = true;
-        ui.removeCallbacks(tick);
-        ui.postDelayed(tick, 700);
+        fastUntil = SystemClock.uptimeMillis() + 3500;
+        tickSoon(150);
+        // Warm the GPU while YouTube loads. The provider does no network
+        // work and allocates no pictures until a compatible video is found.
+        WORKER.execute(() -> {
+            try {
+                host.getContentResolver().call(PROVIDER, "warm", null, null);
+            } catch (Exception ignored) { /* The companion is optional. */ }
+        });
     }
     public void pause() {
         active = false;
@@ -80,7 +99,14 @@ public final class ShieldHdr {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_MENU:
             case KeyEvent.KEYCODE_BACK:
-                openAfter = SystemClock.uptimeMillis() + 800;
+                recentInput = SystemClock.uptimeMillis();
+                boolean select = event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER ||
+                        event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+                openAfter = recentInput + (select ? 75 : 350);
+                if (select && !showing && event.getAction() == KeyEvent.ACTION_UP) {
+                    fastUntil = recentInput + 3500;
+                    tickSoon(40);
+                }
                 ui.removeCallbacks(refreshBadge);
                 if (showing && event.getAction() == KeyEvent.ACTION_UP)
                     ui.postDelayed(refreshBadge, 280);
@@ -106,9 +132,10 @@ public final class ShieldHdr {
         if (!video.equals(parts[0])) {
             clear();
             video = "";
-            if (!playing || host.getWindowManager().getDefaultDisplay().getHdrCapabilities().getSupportedHdrTypes().length == 0) return;
+            if (host.getWindowManager().getDefaultDisplay().getHdrCapabilities().getSupportedHdrTypes().length == 0) return;
             video = parts[0];
             session = Long.toHexString(System.nanoTime());
+            probeAt = SystemClock.uptimeMillis();
             request("hdr", new Bundle());
         }
         // Only a new decoder waits for the remote to settle. An active one keeps
@@ -133,6 +160,7 @@ public final class ShieldHdr {
         args.putLong("sample", SystemClock.elapsedRealtime());
         args.putLong("ms", Long.parseLong(parts[1]));
         args.putBoolean("playing", playing);
+        args.putBoolean("menu", !host.hasWindowFocus() || SystemClock.uptimeMillis() - recentInput < 6500);
         args.putFloat("speed", Integer.parseInt(parts[3]) / 1000f);
         request("sync", args);
     }
@@ -159,14 +187,32 @@ public final class ShieldHdr {
             if (!method.equals("close")) ui.post(() -> {
                 if (seq != epoch || !active) return;
                 if (result == null) { clear(); return; }
-                if (result.getBoolean("failed")) { clear(); return; }
+                if (result.getBoolean("failed")) {
+                    clear();
+                    // A live stall can outlast the follower's buffer. Let the
+                    // original picture play continuously while reconnecting.
+                    // A second failure in the next minute stays on Cobalt.
+                    long now = SystemClock.uptimeMillis();
+                    if (result.getBoolean("recoverLive") &&
+                            (!id.equals(recoveryVideo) || now - lastRecovery > 60000)) {
+                        recoveryVideo = id;
+                        lastRecovery = now;
+                        video = "";
+                        Log.i("ShieldHDR", "Recovering the live video layer");
+                    }
+                    return;
+                }
                 if (method.equals("hdr") && result.getBoolean("hdr")) {
                     pending = result;
+                    Log.i("ShieldHDR", "HDR stream found in " + (SystemClock.uptimeMillis() - probeAt) + "ms");
+                    tickSoon(0);
                 } else if (method.equals("sync")) {
                     String next = result.getString("label", "");
                     if (!next.equals(label)) {
                         if (!next.isEmpty() && !showing && !swap(true)) { clear(); return; }
                         if (next.isEmpty() && showing) { clear(); return; }
+                        if (!showing || label.isEmpty())
+                            Log.i("ShieldHDR", "HDR layer visible " + (SystemClock.uptimeMillis() - probeAt) + "ms after detection");
                         label = next;
                         quality();
                     }
@@ -216,12 +262,16 @@ public final class ShieldHdr {
         final int bufferW = width > 0 ? width * bufferH / height : (bufferH*16/9 + 1) & ~1;
         pending.putInt("width", bufferW);
         pending.putInt("height", bufferH);
-        holder.setFormat(PixelFormat.RGBA_1010102);
+        // The video is fully opaque. Let SurfaceFlinger cull the SDR surface
+        // underneath. The producer still specifies 10-bit RGB on the buffer
+        // queue and verifies the HDR dataspace before showing any pictures.
+        holder.setFormat(PixelFormat.RGBX_8888);
         holder.setFixedSize(bufferW, bufferH);
         holder.addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 if (layer != output) return;
                 if (!swap(false)) ui.post(() -> { if (layer == output) clear(); });
+                else tickSoon(0);
             }
             @Override public void surfaceChanged(SurfaceHolder h,int fmt,int w,int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder h) {

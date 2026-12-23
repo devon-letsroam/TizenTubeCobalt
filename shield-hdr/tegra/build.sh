@@ -1,0 +1,49 @@
+#!/bin/bash
+# Build the offscreen benchmark after building the fork's HDRTube companion.
+set -euo pipefail
+[[ $# == 2 || ( $# == 3 && ${3:-} == --player ) ]] || {
+    echo "usage: $0 HDRTUBE_DIR OUTPUT_DIR [--player]" >&2
+    exit 2
+}
+root=$(cd "$1" && pwd)
+src=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$2"
+cd "$2"
+ndk="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/27.1.12297006}"
+host=darwin-x86_64
+if [[ "$(uname -s)" == Linux ]]; then host=linux-x86_64; fi
+cc="$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android30-clang"
+shaders="$ndk/shader-tools/$host"
+ff="$root/native/src/ffmpeg"
+libs="$root/native/out/arm64-v8a"
+common=(-fvisibility=hidden -O3 -mtune=cortex-a57 -march=armv8-a+crc -I"$libs/include" -I"$src")
+link=(-L"$libs/lib" -lavcodec -lavutil -ldav1d -llog -lm -ldl -static-libstdc++)
+python3 "$src/translate.py" "$ff"
+for name in inter4 inter8 inter16 intra filter output large; do
+    shader="${name%%[0-9]*}"
+    "$shaders/glslc" -O --target-env=vulkan1.1 -DTILE="${name#$shader}" "$src/$shader.comp" -o "$name.spv"
+    "$shaders/spirv-val" --target-env vulkan1.1 "$name.spv"
+done
+for name in translate_frame translate_block; do
+    "$cc" "${common[@]}" -Wno-switch -std=c17 -fPIC -DPIC -D_ISOC11_SOURCE \
+        -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -I"$libs/config" -I"$ff" \
+        -I"$ff/libavcodec" -I"$ff/compat/stdbit" -c "$name.c" -o "$name.o"
+done
+if [[ ${3:-} == --player ]]; then
+    for shader in triangle.vert pq.frag; do
+        name="${shader%%.*}"
+        "$shaders/glslc" -O --target-env=vulkan1.1 "$src/$shader" -o "$name.spv"
+        "$shaders/spirv-val" --target-env vulkan1.1 "$name.spv"
+        "$shaders/glslc" -O --target-env=vulkan1.1 -mfmt=c "$src/$shader" -o "$name.inc"
+    done
+    python3 "$src/shaders.py" > shaders.h
+    "$cc++" "${common[@]}" -I. -DTEGRA_PLAYER -fPIC -std=c++17 -shared \
+        -Wl,--no-undefined,--exclude-libs,ALL,-z,max-page-size=16384 \
+        -Wl,-Bsymbolic,-soname,libtegravp9.so "$src/runtime.cc" "$src/direct.cc" "$src/player.cc" \
+        translate_frame.o translate_block.o "${link[@]}" -lvulkan -landroid -lnativewindow \
+        -o libtegravp9.so
+    exit
+fi
+"$cc++" "${common[@]}" -std=c++17 "$src/test.cc" "$src/runtime.cc" \
+    translate_frame.o translate_block.o "${link[@]}" -lvulkan -o translator
+"$cc++" "${common[@]}" -std=c++17 -DREFERENCE "$src/test.cc" "${link[@]}" -o ref

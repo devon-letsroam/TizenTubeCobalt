@@ -1,0 +1,312 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// VP9 10-bit 4:2:0 loop filter. Adapted from FFmpeg libavcodec/vp9lpf.c
+// and vp9dsp_template.c, Copyright 2013 Ronald S. Bultje and Clément Bœsch.
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { uint data[]; };
+layout(binding = 1, r16ui) coherent uniform uimage2D dstFrame;
+layout(push_constant) uniform Params {
+    int width, height, first, count, p0, p1, p2, p3;
+};
+
+int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
+          int span, int level) {
+    int limit = level;
+    if (p0 != 0) limit = min(level >> ((p0 + 3) >> 2), 9 - p0);
+    limit = max(limit, 1);
+    int blimit = (2 * (level + 2) + limit) * 4;
+    ivec2 a = ivec2(l.w, r.x);
+    ivec2 b = ivec2(l.z, r.y);
+    ivec2 c = ivec2(l.y, r.z);
+    ivec2 d = ivec2(l.x, r.w);
+    ivec2 nearDiff = abs(a - b);
+    ivec2 delta = max(nearDiff, max(abs(c - b), abs(d - c)));
+    if (max(delta.x, delta.y) > limit * 4 ||
+        2 * abs(a.x - a.y) + (abs(b.x - b.y) >> 1) > blimit) return 0;
+
+    // Components of each pair are the two sides of the boundary. For flat
+    // areas, sum the window once and slide outwards, repeating each endpoint.
+    ivec2 inside = max(nearDiff, max(abs(c - a), abs(d - a)));
+    if (span >= 8 && max(inside.x, inside.y) <= 4) {
+        ivec2 e = ivec2(lfar.w, rfar.x);
+        ivec2 f = ivec2(lfar.z, rfar.y);
+        ivec2 g = ivec2(lfar.y, rfar.z);
+        ivec2 h = ivec2(lfar.x, rfar.w);
+        ivec2 outside = max(max(abs(e - a), abs(f - a)), max(abs(g - a), abs(h - a)));
+        ivec2 sum = a + b + c + d;
+        if (span == 16 && max(outside.x, outside.y) <= 4) {
+            sum += e + f + g + h;
+            sum = ivec2(sum.x + sum.y + 8) - h.yx;
+            ivec2 aa = (sum + a) >> 4;
+            sum += h - g.yx;
+            ivec2 bb = (sum + b) >> 4;
+            sum += h - f.yx;
+            ivec2 cc = (sum + c) >> 4;
+            sum += h - e.yx;
+            ivec2 dd = (sum + d) >> 4;
+            sum += h - d.yx;
+            ivec2 ee = (sum + e) >> 4;
+            sum += h - c.yx;
+            ivec2 ff = (sum + f) >> 4;
+            sum += h - b.yx;
+            ivec2 gg = (sum + g) >> 4;
+            lfar.yzw = ivec3(gg.x, ff.x, ee.x);
+            l = ivec4(dd.x, cc.x, bb.x, aa.x);
+            r = ivec4(aa.y, bb.y, cc.y, dd.y);
+            rfar.xyz = ivec3(ee.y, ff.y, gg.y);
+            return 2;
+        } else {
+            sum = ivec2(sum.x + sum.y + 4) - d.yx;
+            ivec2 aa = (sum + a) >> 3;
+            sum += d - c.yx;
+            ivec2 bb = (sum + b) >> 3;
+            sum += d - b.yx;
+            ivec2 cc = (sum + c) >> 3;
+            l.yzw = ivec3(cc.x, bb.x, aa.x);
+            r.xyz = ivec3(aa.y, bb.y, cc.y);
+        }
+        return 1;
+    }
+
+    bool hev = max(nearDiff.x, nearDiff.y) > (level >> 4) * 4;
+    int t = hev ? clamp(b.x - b.y, -512, 511) : 0;
+    t = clamp(t + 3 * (a.y - a.x), -512, 511);
+    int q = min(t + 4, 511) >> 3;
+    int p = min(t + 3, 511) >> 3;
+    l.w = clamp(a.x + p, 0, 1023);
+    r.x = clamp(a.y - q, 0, 1023);
+    if (!hev) {
+        int halfDelta = (q + 1) >> 1;
+        l.z = clamp(b.x + halfDelta, 0, 1023);
+        r.y = clamp(b.y - halfDelta, 0, 1023);
+    }
+    return int((p | q) != 0);
+}
+
+ivec4 pixels(ivec2 at, ivec2 stepXY) {
+    return ivec4(imageLoad(dstFrame, at).x, imageLoad(dstFrame, at + stepXY).x,
+                 imageLoad(dstFrame, at + 2 * stepXY).x, imageLoad(dstFrame, at + 3 * stepXY).x);
+}
+void store4(ivec2 at, ivec2 stepXY, ivec4 v) {
+    imageStore(dstFrame, at + 0 * stepXY, uvec4(uint(v[0])));
+    imageStore(dstFrame, at + 1 * stepXY, uvec4(uint(v[1])));
+    imageStore(dstFrame, at + 2 * stepXY, uvec4(uint(v[2])));
+    imageStore(dstFrame, at + 3 * stepXY, uvec4(uint(v[3])));
+}
+
+// FFmpeg VP9Filter uses one bit per column in each byte of mask[row].
+// Each segment has an optional outer edge at x and an optional inner
+// 4-tap edge at x+4. Subsampled planes use the odd mask bit for the latter.
+uint flags(int maskBase, ivec2 cell, int ss, bool rows, bool atBorder) {
+    uint m = data[maskBase + cell.y] >> cell.x;
+    if (ss == 1) {
+        uint odd = rows ? data[maskBase + cell.y + 1] >> cell.x : m >> 1;
+        m = (m & 0x010101u) | ((odd & 0x010000u) << 8);
+    }
+    return m & (atBorder ? 0x01000000u : 0x01010101u);
+}
+
+// One invocation owns a line. Keep its last eight samples live until
+// the next edge consumes them. No image reads after writes on this line.
+void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool atBorder) {
+    if (lane >= (rows ? dims.x : dims.y)) return;
+    int maskBase=sbBase+16+ss*16+int(rows)*8;
+    ivec2 stepXY=rows?ivec2(0,1):ivec2(1,0);
+    ivec2 at=sb+lane*stepXY.yx;
+    ivec2 cell=((lane>>3)<<ss)*stepXY.yx;
+    int side=rows?dims.y:dims.x;
+    ivec4 lf=ivec4(0), l=ivec4(0);
+    bool have=false;
+    int pending=0;
+    for (int i=0; i<side; i+=8,at+=8*stepXY,cell+=stepXY<<ss) {
+        uint cur=flags(maskBase,cell,ss,rows,atBorder && i==0);
+        bool outer=(cur&0x010101u)!=0u;
+        bool inner=(cur&0x01000000u)!=0u;
+        bool wide=(cur&1u)!=0u;
+        if (cur==0u && pending==0) {have=false; continue;}
+        ivec4 a=ivec4(0), b=ivec4(0);
+        int level=int((data[sbBase+2*cell.y+(cell.x>>2)]>>(8*(cell.x&3)))&63u);
+        int changed=0;
+        if (cur!=0u) {
+            a=pixels(at,stepXY);
+            b=pixels(at+4*stepXY,stepXY);
+        }
+        if (outer) {
+            if (!have) {
+                l=pixels(at-4*stepXY,stepXY);
+                if (wide) lf=pixels(at-8*stepXY,stepXY);
+            }
+            changed=edge(lf,l,a,b,wide?16:(cur&256u)!=0u?8:4,level);
+        }
+        if (pending>0 || changed==2) store4(at-8*stepXY,stepXY,lf);
+        if (pending==2 || changed>0) store4(at-4*stepXY,stepXY,l);
+        if (inner) {
+            ivec4 unused0=ivec4(0),unused1=ivec4(0);
+            if (edge(unused0,a,b,unused1,4,level)!=0) changed=2;
+        }
+        pending=changed;
+        have=cur!=0u;
+        lf=a;
+        l=b;
+    }
+    if (pending>0) store4(at-8*stepXY,stepXY,lf);
+    if (pending==2) store4(at-4*stepXY,stepXY,l);
+}
+
+// Most VP9 edges in high resolution material are 16-wide, aligned to
+// multiples of 16. Such an edge reads 8 pixels on either side. Shift the
+// working grid by 8 to put both edges through the middle of a 16x16 tile.
+// Any narrow or unaligned filter touching a tile disqualifies it. The
+// original wavefront later handles every edge of each disqualified tile.
+shared int scratch[8*256];
+
+int wideFilter(inout ivec4 a, inout ivec4 b, inout ivec4 c, inout ivec4 d, int level) {
+    if (level < 0) return 0;
+    return edge(a, b, c, d, 16, level);
+}
+
+void loadTile(int base, int lane, bool rows, out ivec4 a, out ivec4 b, out ivec4 c, out ivec4 d) {
+    int start = base + (rows ? 0 : lane * 32);
+    int stride = rows ? 32 : 0;
+    a[0] = scratch[start + stride*0 + (lane ^ 0)];
+    b[0] = scratch[start + stride*(0+4) + (lane ^ (0+4))];
+    c[0] = scratch[start + stride*(0+8) + (lane ^ (0+8))];
+    d[0] = scratch[start + stride*(0+12) + (lane ^ (0+12))];
+    a[1] = scratch[start + stride*1 + (lane ^ 1)];
+    b[1] = scratch[start + stride*(1+4) + (lane ^ (1+4))];
+    c[1] = scratch[start + stride*(1+8) + (lane ^ (1+8))];
+    d[1] = scratch[start + stride*(1+12) + (lane ^ (1+12))];
+    a[2] = scratch[start + stride*2 + (lane ^ 2)];
+    b[2] = scratch[start + stride*(2+4) + (lane ^ (2+4))];
+    c[2] = scratch[start + stride*(2+8) + (lane ^ (2+8))];
+    d[2] = scratch[start + stride*(2+12) + (lane ^ (2+12))];
+    a[3] = scratch[start + stride*3 + (lane ^ 3)];
+    b[3] = scratch[start + stride*(3+4) + (lane ^ (3+4))];
+    c[3] = scratch[start + stride*(3+8) + (lane ^ (3+8))];
+    d[3] = scratch[start + stride*(3+12) + (lane ^ (3+12))];
+}
+
+void saveTile(int base, int lane, bool rows, ivec4 a, ivec4 b, ivec4 c, ivec4 d) {
+    int start = base + (rows ? 0 : lane * 32);
+    int stride = rows ? 32 : 0;
+    scratch[start + stride*0 + (lane ^ 0)] = a[0];
+    scratch[start + stride*(0+4) + (lane ^ (0+4))] = b[0];
+    scratch[start + stride*(0+8) + (lane ^ (0+8))] = c[0];
+    scratch[start + stride*(0+12) + (lane ^ (0+12))] = d[0];
+    scratch[start + stride*1 + (lane ^ 1)] = a[1];
+    scratch[start + stride*(1+4) + (lane ^ (1+4))] = b[1];
+    scratch[start + stride*(1+8) + (lane ^ (1+8))] = c[1];
+    scratch[start + stride*(1+12) + (lane ^ (1+12))] = d[1];
+    scratch[start + stride*2 + (lane ^ 2)] = a[2];
+    scratch[start + stride*(2+4) + (lane ^ (2+4))] = b[2];
+    scratch[start + stride*(2+8) + (lane ^ (2+8))] = c[2];
+    scratch[start + stride*(2+12) + (lane ^ (2+12))] = d[2];
+    scratch[start + stride*3 + (lane ^ 3)] = a[3];
+    scratch[start + stride*(3+4) + (lane ^ (3+4))] = b[3];
+    scratch[start + stride*(3+8) + (lane ^ (3+8))] = c[3];
+    scratch[start + stride*(3+12) + (lane ^ (3+12))] = d[3];
+}
+
+layout(binding = 5) uniform sampler2D normalizedFrame;
+ivec4 quad(ivec2 origin, ivec2 stepXY, int i, bool odd) {
+    vec2 center = vec2(origin + (2*i+1)*stepXY) / vec2(width,height*3/2);
+    vec4 block = textureGather(normalizedFrame,center);
+    vec4 scan = stepXY.x == 1 ? block.wzxy : block.wxzy;
+    ivec4 p = ivec4(scan*65535.0 + 0.5);
+    ivec2 other = subgroupShuffleXor(odd ? p.xy : p.zw,1);
+    return odd ? ivec4(other,p.zw) : ivec4(p.xy,other);
+}
+void tiles() {
+    int sub = int(gl_SubgroupInvocationID) & 15;
+    int group = int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) >> 4;
+    int index = int(gl_WorkGroupID.x)*8 + group;
+    if (index >= count) return;
+    uint coord = data[first+2*index];
+    uint levels = data[first+2*index+1] >> ((sub>>3)*8);
+    int vertical = int(levels&255u);
+    int horizontal = int((levels>>16)&255u);
+    if (vertical == 0) vertical = -1;
+    if (horizontal == 0) horizontal = -1;
+    ivec2 origin = ivec2(coord&4095u, (coord>>12)&4095u);
+    int mode = int(coord>>24);
+    bool onlyH = mode == 1;
+    bool both = mode >= 2;
+    ivec2 stepXY = onlyH ? ivec2(0,1) : ivec2(1,0);
+    int initial = onlyH ? horizontal : vertical;
+    if (!both && initial < 0) return;
+    ivec2 src = origin + sub * stepXY.yx;
+    bool odd = (sub&1) != 0;
+    ivec2 line = origin + ((sub&~1)+1)*stepXY.yx + (sub&1)*8*stepXY;
+    ivec4 q0 = quad(line,stepXY,0,odd);
+    ivec4 q1 = quad(line,stepXY,1,odd);
+    ivec4 q2 = quad(line,stepXY,2,odd);
+    ivec4 q3 = quad(line,stepXY,3,odd);
+    ivec4 a = ivec4(q0.xy,q1.xy);
+    ivec4 b = ivec4(q2.xy,q3.xy);
+    ivec4 c = ivec4(q0.zw,q1.zw);
+    ivec4 d = ivec4(q2.zw,q3.zw);
+    bool edgeX = mode >= 3;
+    bool early = !both || !edgeX || (mode == 4 && sub < 8);
+    int change = 0;
+    if (early) change = wideFilter(a,b,c,d,initial);
+
+    if (both) {
+        // At a superblock seam the left half's horizontal operation comes
+        // first. At a corner the upper vertical operation precedes both.
+        int base = (group >> 1)*512 + (group & 1)*16;
+        saveTile(base,sub,false,a,b,c,d);
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        if (edgeX) {
+            if (sub < 8 && horizontal >= 0) {
+                loadTile(base,sub,true,a,b,c,d);
+                wideFilter(a,b,c,d,horizontal);
+                saveTile(base,sub,true,a,b,c,d);
+            }
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+            if (!early && vertical >= 0) {
+                loadTile(base,sub,false,a,b,c,d);
+                wideFilter(a,b,c,d,vertical);
+                saveTile(base,sub,false,a,b,c,d);
+            }
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+        }
+        loadTile(base,sub,true,a,b,c,d);
+        if (!edgeX || sub >= 8) wideFilter(a,b,c,d,horizontal);
+        change = 2;
+        stepXY = ivec2(0,1);
+        src = origin + ivec2(sub,0);
+    }
+    if (change == 2) {
+        store4(src, stepXY, a);
+        store4(src+12*stepXY, stepXY, d);
+    }
+    if (change > 0) {
+        store4(src+4*stepXY, stepXY, b);
+        store4(src+8*stepXY, stepXY, c);
+    }
+}
+
+void main() {
+    if (p3 != 0) {
+        tiles();
+        return;
+    }
+    int id=int(gl_LocalInvocationIndex);
+    int job=int(gl_WorkGroupID.x)*16+(id>>3);
+    if (job>=count) return;
+    uint cmd=data[p1+job];
+    int col=int(cmd&63u),row=int((cmd>>6)&63u);
+    int sbBase=first+48*(row*((width+63)>>6)+col);
+    int ss=int((cmd>>15)&1u);
+    int lane=int((cmd>>12)&7u)*8+(id&7);
+    bool rows=(cmd&65536u)!=0u;
+    int side=64>>ss;
+    ivec2 size=ivec2(width,height)>>ss;
+    ivec2 origin=ivec2(col,row)*side;
+    ivec2 sb=origin+ivec2((cmd&131072u)!=0u ? size.x:0,ss!=0?height:0);
+    ivec2 dims=min(ivec2(side),size-origin);
+    line(sbBase,ss,sb,dims,lane,rows,rows?row==0:col==0);
+}

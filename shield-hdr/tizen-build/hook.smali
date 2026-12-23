@@ -12,13 +12,13 @@
     return-void
 .end method
 
-.method protected onPause()V
+.method protected onStop()V
     .locals 1
     iget-object v0, p0, Ldev/cobalt/app/MainActivity;->hdr:Ldev/cobalt/coat/ShieldHdr;
     if-eqz v0, :done
     invoke-virtual {v0}, Ldev/cobalt/coat/ShieldHdr;->pause()V
     :done
-    invoke-super {p0}, Ldev/cobalt/coat/CobaltActivity;->onPause()V
+    invoke-super {p0}, Ldev/cobalt/coat/CobaltActivity;->onStop()V
     return-void
 .end method
 

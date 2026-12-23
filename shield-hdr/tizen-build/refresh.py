@@ -79,7 +79,7 @@ def hook():
     browser = Path("src/smali_classes3/org/chromium/content_public/browser")
     host = (dev/"coat/CobaltActivity.smali").read_text().splitlines()
     require(".method public getActiveWebContents()Lorg/chromium/content_public/browser/WebContents;" in host
-            and all(f".method protected {m}()V" in host for m in ("onPause", "onResume"))
+            and all(f".method protected {m}()V" in host for m in ("onStop", "onResume"))
             and not any(" dispatchKeyEvent(" in line for line in host), "Cobalt activity methods")
     for name, method in [
         ("WebContents", "evaluateJavaScript(Ljava/lang/String;Lorg/chromium/content_public/browser/JavaScriptCallback;)V"),
@@ -89,7 +89,7 @@ def hook():
     path = dev/"app/MainActivity.smali"
     text = path.read_text()
     require(".super Ldev/cobalt/coat/CobaltActivity;" in text.splitlines()
-            and not re.search(r"^\.method .* (onResume|onPause|dispatchKeyEvent)\(|^\.field .* hdr:", text, re.M)
+            and not re.search(r"^\.method .* (onResume|onStop|dispatchKeyEvent)\(|^\.field .* hdr:", text, re.M)
             and not list(Path("src").glob("smali*/dev/cobalt/coat/ShieldHdr*.smali")), "hook conflicts")
     marker = ".method public constructor <init>()V"
     require(text.count(marker) == 1, "main constructor")

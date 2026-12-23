@@ -44,9 +44,10 @@ public class MainActivity extends CobaltActivity {
   }
 
   @Override
-  protected void onPause() {
+  protected void onStop() {
+    // A settings panel takes focus while the video is still visible.
     if (hdr != null) hdr.pause();
-    super.onPause();
+    super.onStop();
   }
 
   @Override

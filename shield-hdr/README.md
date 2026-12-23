@@ -13,21 +13,28 @@ The Android fork keeps Cobalt's playback controls, audio, captions and timeline.
 
 Re-run the host refresh tool for new Cobalt releases. It checks the APK signer, release checksum and required methods and stops if they change. It never installs automatically. Test playback after upgrading because YouTube can also change its web player. The companion can be upgraded independently. See [the upstream checker](updates/README.md) for Arc metadata changes and HDRTube revisions.
 
-## Limits
+## Playback and limits
 
-A 4K HDMI mode does not establish 4K source playback. The plugin checks timing before revealing the HDR layer. The Shield's VP9 hardware supports profile 0, so YouTube 10-bit streams need software decoding. Live playback depends on the WebM segments and HLS variants provided. Some public streams expose only SDR. HDR10 display mapping remains TV dependent.
+The packaged Tegra decoder in [tegra](tegra) handles 2560×1440 and 3840×2160 10-bit VP9 profile 2 with limited-range BT.2020 PQ on 64-bit Shield. The tested NVIDIA VP9 hardware decoder rejected profile 2. FFmpeg reads the compressed tiles on the CPU and prepares prediction and residual data. Vulkan reconstructs reference pictures, filters edges and draws the final image directly to an RGB10A2 swapchain. The app checks the buffer format and BT.2020 PQ dataspace and passes through available mastering and light-level metadata. Highlight detail depends on the supplied video and the TV’s tone mapping. There is no Dolby Vision conversion or SDR-to-HDR effect.
 
-## Playback policy
+The plugin keeps Cobalt playing during startup. It compiles shaders while the app opens, retains one idle set of GPU programs between videos and releases per-video buffers on close. The extra layer is opaque so Android can skip drawing the video behind it. Cobalt still owns all input, menus and audio. The Quality row identifies the active HDR source. Its frame rate is the source rate. A 4K60 recording under evaluation is marked as a test.
 
-For recordings the embedded player requires a 3840×2160 source and display by default. It preloads HDR while Cobalt continues playing. For 4K60 VP9 HDR recordings, the player can pin an equivalent 59.94 or 60 fps HLS rendition at the same resolution, bit depth, primaries and transfer. It starts at a whole segment and waits for the Cobalt clock. If the playlist is unavailable, or HLS fails before producing a picture, the player can use the original indexed DASH source. This change addresses startup delays only. If the timing check fails, Cobalt keeps its own adaptive video and may select SDR or a lower resolution. This cannot guarantee sustained 4K60. For live broadcasts it selects the highest native resolution up to 2160p and looks for HDR at that resolution. The WebM path accounts for a partial initial segment, starts on a keyframe and follows Cobalt's broadcast clock. The HLS fallback follows its own live edge and may differ from the Cobalt timeline. The standalone player keeps HLS audio. Live sync and frame rate can vary across streams.
+- Recordings require an actual 3840×2160 HDR track and 4K display by default. A matching 59.94 or 60 fps VP9 HLS rendition can start at a segment boundary. Indexed DASH is available if the playlist is missing or startup fails.
+- Live playback selects the highest available resolution up to 2160p. It looks for HDR at that resolution. Numbered WebM segments follow the broadcast clock, including a possible partial first segment. A 1440p broadcast stays at 1440p. A new signed URL can replace a stale one only when the track and sequence timing still match. The HLS fallback follows its own live edge.
+- When HDR cannot stay synchronized, Cobalt's adaptive stream remains available. A live interruption can trigger an automatic retry. A quality label or HDMI mode alone cannot establish the source size, display cadence or final TV tone mapping.
+- The optional experimental detail setting in HDR Tube combines hardware-decoded 4K SDR and 720p PQ. It is disabled by default and excluded from the results below.
 
-The optional experimental detail setting in HDR Tube pairs hardware-decoded 4K SDR frames with matching 720p PQ frames for high frame rate recordings. This approximates highlight detail and adds a third simultaneous stream. It is off by default. Neither this experiment nor full software decoding sustained 60 fps in Shield testing.
+## Verify the packaged decoder
 
-For a playback check, inspect `adb logcat -s ShieldHDR:I HDRTube:W HdrTubeDirect:I` for frame rate, drift and buffer dimensions. Check the current color mode in `adb shell dumpsys SurfaceFlinger` and the TV's HDR indicator separately. A PQ buffer can exist during preloading while the display is still SDR.
+After building the companion, run `./tegra/build.sh player /path/to/out` for the CPU reference, translator and SPIR-V files. Copy the two executables, all SPIR-V files and a short 10-bit VP9 IVF clip to a temporary working directory on the Shield. Run `./ref sample.ivf --crc` and `./translator sample.ivf --crc` there. Compare every `frame` line across all three visible planes. Run without `--crc` for throughput. The offscreen benchmark uses a compute color conversion. The Android player uses the fragment shader in `pq.frag`. The JNI smoke test in `TegraVp9.java` also exercises flush, output lifetime and reopen.
 
-## Tegra rendering and tests
+For actual playback use `adb logcat -s ShieldHDR:I HDRTube:W` to check source, drift, buffer, dropped frames and surface submissions. Use `dumpsys SurfaceFlinger` for the visible source crop, dataspace and active color mode. Find the exact video layer name using `dumpsys SurfaceFlinger --list`. Measure the second timestamp column of `dumpsys SurfaceFlinger --latency "layer name"`, excluding zero, pending and repeated samples. Check the TV's HDR indicator separately.
 
-The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The ARM64 build tunes VP9 motion copies, compound prediction and loop filtering. For 10-bit frame-parallel VP9, it skips coefficient statistics that the decoder never uses for probability adaptation. On the supported 10-bit 4:2:0 sizes FFmpeg can decode into cached, host-visible Vulkan memory. A semaphore makes CPU writes visible to GL, which samples luma in place and transfers the two chroma planes. The decoder retains the frame until rendering finishes. Logcat reports `Vulkan shared VP9` on success. Other paths use a fenced upload buffer or separate plane uploads. The presenter returns pending display fences to Android on timeout and clears stale render targets on size changes. The original integer shader remains the fallback for devices without texture views. Filtering can differ by a few 10-bit code values.
+On the Shield TV Pro, all 360 visible YUV frame checksums across two 4K recordings and one 1440p live capture matched the CPU reference. One 509-frame sample of visible 1440p HDR video measured 59.94 fps. A separate silent 4K HDR loop using the fragment output stage measured 59.24 fps over 509 frames with six missed refreshes. Neither short test guarantees sustained 4K60 in Cobalt. Busy scenes and menus can still slow playback and cause an automatic return to Cobalt.
+
+## Earlier GPU experiments
+
+The standalone player can also decode into cached, host-visible Vulkan memory, sample luma in place with GL and transfer two chroma planes. Logcat reports `Vulkan shared VP9` on that path. The integrated translator above reports `VP9 Tegra Vulkan`.
 
 The standalone GPU tests run offscreen with the Android NDK and an authorized Shield. Run these from this directory, supplying the target serial and ADB server port.
 
@@ -44,7 +51,7 @@ For a real bitstream, run `gpu-probe/playback.sh ./player SERIAL PORT clip.ivf` 
 
 Use the display and dropped-frame checks above for actual playback.
 
-## Shield TV Pro results
+## Earlier Shield TV Pro benchmark results
 
 The tested Android 11 Shield identified its GPU as Tegra X1 rev B. In a 20-trial offscreen run, median upload plus draw was 20.75 ms with integer sampling, 20.61 ms with normalized chroma views and 16.25 ms with mapped luma. The two filtered paths produced identical pixels. Their largest difference from integer sampling was two 10-bit RGB code values. These numbers exclude compressed decoding and HDMI presentation. The motion probe measured 6.93 ms median over ten synthetic luma frames in a separate run.
 

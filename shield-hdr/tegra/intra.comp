@@ -1,0 +1,131 @@
+#version 450
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// VP9 10-bit intra prediction. Mode numbers and border rules follow FFmpeg
+// libavcodec/vp9.h, vp9recon.c and vp9dsp_template.c.
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Input { uint data[]; };
+layout(binding = 1, r16ui) uniform uimage2D dstFrame;
+layout(push_constant) uniform Params {
+    int width, height, first, count, p0, p1, p2, p3;
+};
+
+// One unfiltered boundary per transform. Relative to the corner at 32,
+// positive indices run to the right and negative indices run down.
+shared int edge[65];
+shared int dc;
+
+int avg2(int a, int b) {
+    return (edge[a] + edge[b] + 1) >> 1;
+}
+
+int avg3(int a, int b, int c) {
+    return (edge[a] + 2 * edge[b] + edge[c] + 2) >> 2;
+}
+
+// Horizontal-down is the transpose of vertical-right. On the far side of
+// the corner both advance by one boundary sample per row instead of half.
+int acrossCorner(int d, int signStep) {
+    if (d >= 0 && (d & 1) == 0) {
+        int i = 32 + signStep * (d >> 1);
+        return avg2(i, i + signStep);
+    }
+    int i = 32 + signStep * (d < 0 ? d + 1 : (d + 1) >> 1);
+    return avg3(i - 1, i, i + 1);
+}
+
+int alongEdge(int d, int signStep, int len) {
+    int j = d >> 1;
+    int a = 32 + signStep * min(j + 1, len);
+    int b = 32 + signStep * min(j + 2, len);
+    if ((d & 1) == 0) return avg2(a, b);
+    return avg3(a, b, 32 + signStep * min(j + 3, len));
+}
+
+int predict(int mode, int x, int y, int n, int topLen) {
+    switch (mode) {
+    case 0: return edge[33 + x];
+    case 1: return edge[31 - y];
+    case 2: return dc;
+    case 3: {
+        int i = x + y;
+        // The last diagonal of a 4x4 uses the final sample without filtering.
+        if ((n == 4 && i == 6) || i >= topLen - 1) return edge[32 + topLen];
+        return avg3(33 + i, 34 + i, min(35 + i, 32 + topLen));
+    }
+    case 4: {
+        int i = 32 + x - y;
+        return avg3(i - 1, i, i + 1);
+    }
+    case 5: return acrossCorner(2 * x - y, 1);
+    case 6: return acrossCorner(2 * y - x, -1);
+    case 7: return alongEdge(2 * x + y, 1, topLen);
+    case 8: return alongEdge(2 * y + x, -1, n);
+    case 9: return clamp(edge[33 + x] + edge[31 - y] - edge[32], 0, 1023);
+    default: return 512;
+    }
+}
+
+void main() {
+    int cmd = int(gl_WorkGroupID.x);
+    if (cmd >= count) return;
+    int start = first + 4 * cmd;
+    ivec2 origin = ivec2(data[start], data[start + 1]);
+    int flags = int(data[start + 2]);
+    int delta = int(data[start + 3]);
+    int mode = flags & 15;
+    int n = 4 << ((flags >> 4) & 3);
+
+    // Chroma is packed side by side below Y. Never read from the other
+    // plane when extending the edge of a partially visible transform.
+    bool chroma = origin.y >= height;
+    ivec2 size = chroma ? ivec2(width, height) / 2 : ivec2(width, height);
+    ivec2 offset = chroma ? ivec2(origin.x >= size.x ? size.x : 0, height) : ivec2(0);
+    ivec2 leftInPlane = offset + size - origin;
+    bool top = (flags & 64) != 0 && origin.y > offset.y;
+    bool left = (flags & 128) != 0 && origin.x > offset.x;
+    bool extra = n == 4 && (mode == 3 || mode == 7) && (flags & 256) != 0;
+    int topLen = extra && top && leftInPlane.x >= 8 ? 8 : n;
+    // True motion collapses to a single edge when the other is missing.
+    if (mode == 9 && !(top && left)) mode = top ? 0 : 1;
+
+    int lane = int(gl_LocalInvocationIndex);
+
+    if (lane <= topLen && mode != 1 && mode != 8) {
+        ivec2 p = origin + ivec2(min(lane-1, leftInPlane.x - 1), -1);
+        bool corner = lane==0;
+        int defval=corner && top ? 513:511;
+        bool valid=top && (!corner || (left && ((mode>=4 && mode<=6) || mode==9)));
+        edge[32+lane] = valid ? int(imageLoad(dstFrame, p).r) : defval;
+    }
+    if (lane < n && mode != 0 && mode != 3 && mode != 7) {
+        ivec2 p = origin + ivec2(-1, min(lane, leftInPlane.y - 1));
+        edge[31-lane] = left ? int(imageLoad(dstFrame, p).r) : 513;
+    }
+    barrier();
+
+    if (mode == 2) {
+        if (lane == 0) {
+            int sum = 0;
+            int samples = n * (int(top) + int(left));
+            for (int i = 0; i < n; ++i) {
+                if (top) sum += edge[33 + i];
+                if (left) sum += edge[31 - i];
+            }
+            dc = samples == 0 ? 512 : (sum + (samples >> 1)) / samples;
+        }
+        barrier();
+    }
+
+    for (int i = lane; i < n * n; i += 64) {
+        int x = i & (n - 1);
+        int y = i >> (2 + ((flags >> 4) & 3));
+        if (x >= leftInPlane.x || y >= leftInPlane.y) continue;
+        int value = predict(mode, x, y, n, topLen);
+        if (delta != 0) {
+            uint pair = data[delta + (i >> 1)];
+            value += int((pair >> ((i & 1) * 16)) & 65535u) - 2048;
+        }
+        imageStore(dstFrame, origin + ivec2(x, y), uvec4(uint(clamp(value, 0, 1023))));
+    }
+}
