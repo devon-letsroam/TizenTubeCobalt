@@ -1,0 +1,88 @@
+#version 310 es
+precision highp int;
+precision highp float;
+
+// Each dispatch shares a single VP9 reference plane and interpolation filter.
+// Each command supplies the tile's plane coordinates and signed Q4 motion.
+layout(local_size_x = 128) in;
+layout(binding = 0) uniform highp usampler2D refPlane;
+uniform ivec4 taps[32];
+uniform int baseCmd;
+layout(std430, binding = 0) readonly buffer Commands { ivec4 motion[]; };
+layout(std430, binding = 1) writeonly buffer OutputPlane { uint pairs[]; };
+
+// A 16-sample span needs three preceding and four following samples.
+shared int src[24 * 24];
+shared int tmp[23 * 16];
+
+int fetchRef(ivec2 p, ivec2 last) {
+    return int(texelFetch(refPlane, clamp(p, ivec2(0), last), 0).r);
+}
+
+// VP9 rounds and clips to 10 bits after each pass, including the first.
+int filter8(ivec4 lo, ivec4 hi, int phase) {
+    ivec4 s = taps[2 * phase] * lo + taps[2 * phase + 1] * hi;
+    return clamp((s.x + s.y + s.z + s.w + 64) >> 7, 0, 1023);
+}
+
+int horizontal(int i, int phase) {
+    int j = (i / 16) * 24 + i % 16;
+    return filter8(ivec4(src[j], src[j+1], src[j+2], src[j+3]),
+                   ivec4(src[j+4], src[j+5], src[j+6], src[j+7]), phase);
+}
+
+int vertical(int i, int phase) {
+    return filter8(ivec4(tmp[i], tmp[i+16], tmp[i+32], tmp[i+48]),
+                   ivec4(tmp[i+64], tmp[i+80], tmp[i+96], tmp[i+112]), phase);
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int index = baseCmd + int(gl_WorkGroupID.x);
+    ivec4 cmd = motion[index];
+    // Arithmetic shift gives the lower pixel even for negative displacements.
+    ivec2 origin = cmd.xy + (cmd.zw >> 4);
+    ivec2 phase = cmd.zw & ivec2(15);
+    ivec2 last = textureSize(refPlane, 0) - ivec2(1);
+    int rows = phase.y == 0 ? 16 : 23;
+    if (phase.x != 0) {
+        ivec2 start = origin - ivec2(3, phase.y == 0 ? 0 : 3);
+        // Gather a 2x2 footprint in one transaction. Target its center,
+        // half a texel from the nearest boundary on each side.
+        vec2 scale = 1. / vec2(last + 1);
+        for (int i = lane; i < ((rows + 1) / 2) * 12; i += 128) {
+            ivec2 xy = ivec2(i % 12, i / 12) * 2;
+            int j = xy.y * 24 + xy.x;
+            ivec4 quad = ivec4(textureGather(refPlane, vec2(start + xy + 1) * scale));
+            src[j] = quad.w;
+            src[j+1] = quad.z;
+            src[j+24] = quad.x;
+            src[j+25] = quad.y;
+        }
+    }
+    barrier();
+
+    // Skip the intermediate plane for integral and horizontal-only motion.
+    if (phase.y != 0) {
+        for (int i = lane; i < 23 * 16; i += 128) {
+            if (phase.x == 0) {
+                tmp[i] = fetchRef(origin + ivec2(i % 16, i / 16 - 3), last);
+            } else {
+                tmp[i] = horizontal(i, phase.x);
+            }
+        }
+    }
+    barrier();
+
+    int i = lane * 2;
+    ivec2 result;
+    if (phase.y != 0) {
+        result = ivec2(vertical(i, phase.y), vertical(i + 1, phase.y));
+    } else if (phase.x != 0) {
+        result = ivec2(horizontal(i, phase.x), horizontal(i + 1, phase.x));
+    } else {
+        ivec2 p = origin + ivec2(i % 16, i / 16);
+        result = ivec2(fetchRef(p, last), fetchRef(p + ivec2(1, 0), last));
+    }
+    pairs[index * 128 + lane] = uint(result.x) | (uint(result.y) << 16);
+}

@@ -5,7 +5,7 @@ The Android fork keeps Cobalt's playback controls, audio, captions and timeline.
 ## Build locally
 
 - Use the Mac Android SDK, Android Studio JBR, build-tools 36.0.0, platform 36, NDK 27.1.12297006 and a private Android debug keystore in the standard location. Keep that key for upgrades.
-- Run `./build-player.sh` in this folder. The companion uses the pinned GPLv3 HDRTube revision and patch. Native libraries come from the checksum-pinned upstream APK. If that asset changes, review the new release before changing the pin.
+- Run `./build-player.sh` in this folder. The companion uses the pinned GPLv3 HDRTube revision and patch. The script uses a Python 3 virtual environment, Meson and Ninja to build the ARM64 decoder from FFmpeg n9.1, dav1d 1.5.5 and the included patches. It builds the presenter for both ARM targets. The 32-bit decoder and helper come from a checksum-pinned upstream APK. If that asset changes, review the new release before changing the pin.
 - For the Android host, place Apktool 3.0.3 at `tizen-build/apktool.jar` and run `python3 tizen-build/refresh.py`. The tool verifies the official ARM release, applies the Java hook, and builds a separate signed APK in a review directory. The Java stub files serve only as compile-time declarations. The unmodified original app can stay installed.
 - Install both outputs using `adb install --no-incremental -r` on the target device. Open TizenTube HDR. Leave the maximum resolution on Auto or 2160p. The standalone app has a separate adaptive playback policy.
 
@@ -27,7 +27,7 @@ For a playback check, inspect `adb logcat -s ShieldHDR:I HDRTube:W HdrTubeDirect
 
 ## Tegra rendering and tests
 
-The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The render thread copies into a write-only mapped buffer and passes the luma plane to the shader directly. A GPU fence protects reuse. If that path is unavailable or the slot is busy, the player falls back to uploading individual planes. The original integer shader remains the fallback for devices without texture views. Filtering can differ by a few 10-bit code values.
+The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The ARM64 build tunes VP9 motion copies, compound prediction and loop filtering. On the supported 10-bit 4:2:0 sizes FFmpeg can decode into cached, host-visible Vulkan memory. A semaphore makes CPU writes visible to GL, which samples luma in place and transfers the two chroma planes. The decoder retains the frame until rendering finishes. Logcat reports `Vulkan shared VP9` on success. Other paths use a fenced upload buffer or separate plane uploads. The presenter returns pending display fences to Android on timeout and clears stale render targets on size changes. The original integer shader remains the fallback for devices without texture views. Filtering can differ by a few 10-bit code values.
 
 The standalone GPU tests run offscreen with the Android NDK and an authorized Shield. Run these from this directory, supplying the target serial and ADB server port.
 
@@ -35,10 +35,17 @@ The standalone GPU tests run offscreen with the Android NDK and an authorized Sh
 - `gpu-probe/run.sh SERIAL PORT` tests a compute shader for single-reference VP9 luma prediction on synthetic 16×16 motion commands. The probe checks CPU reference values at the edges and across the image. It omits entropy decoding, inverse transforms, residuals, chroma, in-loop filtering and display. This kernel is experimental and separate from playback.
 - `gpu-probe/mapped.sh SERIAL PORT` and `gpu-probe/ahb.sh SERIAL PORT` check CPU read and write costs plus GPU correctness on persistent GL memory and Android hardware buffers respectively. The player keeps CPU references in cached decoder memory because mapped memory performs poorly on tiled reads.
 
-These tests use synthetic inputs. Use the display and dropped-frame checks above for actual playback.
+For a real bitstream, run `gpu-probe/playback.sh ./player SERIAL PORT clip.ivf` after building the companion. Use a short 10-bit VP9 4:2:0 clip at 3840×2160 or 2560×1440, 11–600 packets, one visible frame per packet, at most 64 MiB. The script removes the test binary and clip from the Shield on exit. The renderer assumes limited-range BT.2020 PQ. The test covers decoding, shared memory and a 10-bit framebuffer. It excludes streaming, audio, Cobalt, the TV surface and HDMI. The steady rate omits ten startup frames.
+
+- Add `--compare` to compare every seventeenth RGB10 frame pixel for pixel against ordinary texture uploads. The extra readbacks affect timing.
+- Add `--motion` to test a separate compute shader on real motion vectors. A temporary instrumented FFmpeg build supplies decoded references and expected predictors. The GPU checks full 16×16 tiles on single-reference, unscaled inter blocks with regular, smooth or sharp filters. The timer excludes inputs, entropy decoding, residuals, loop filtering, other blocks and presentation. This shader is a diagnostic only.
+
+Use the display and dropped-frame checks above for actual playback.
 
 ## Shield TV Pro results
 
 The tested Android 11 Shield identified its GPU as Tegra X1 rev B. In a 20-trial offscreen run, median upload plus draw was 20.75 ms with integer sampling, 20.61 ms with normalized chroma views and 16.25 ms with mapped luma. The two filtered paths produced identical pixels. Their largest difference from integer sampling was two 10-bit RGB code values. These numbers exclude compressed decoding and HDMI presentation. The motion probe measured 6.93 ms median over ten synthetic luma frames in a separate run.
 
-The player found a 2560×1440 60 fps PQ live broadcast and aligned its clock within 22 ms, but the HDR layer rendered 7.6–11.4 fps over two sampling windows. The player kept the original SDR video visible. The GPU measurements do not establish smooth 4K60 HDR playback.
+On a 120-frame moving 4K60 sample, eight sampled RGB10 frames matched the ordinary upload path exactly. With Cobalt paused the shared-memory run measured 29.1–29.9 fps overall and 31.4–31.5 fps after warmup. With Cobalt playing, a run measured 23.7 fps overall. Five frames in the separate motion test matched all 49,760,512 tested 10-bit predictions. They covered about 70–88% of the samples per picture and took 5.9–10.1 ms for prediction alone.
+
+The live player selected a 2560×1440 60 fps PQ broadcast and used shared VP9 memory. It decoded about 38 fps and presented 19 and 7 fps in two consecutive windows. The timing check left Cobalt visible in SDR. Sustained 4K60 HDR remains unverified.
