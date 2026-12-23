@@ -1099,10 +1099,10 @@ index 0000000..9d9951e
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
 new file mode 100644
-index 0000000..9b78946
+index 0000000..09ad4fe
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,407 @@
 +package app.hdrtube.decoder
 +
 +import android.media.MediaCodec
@@ -1339,14 +1339,18 @@ index 0000000..9b78946
 +    val id = serial++
 +    val gen = generation
 +    inFlight++
-+    // Order transfer before the output notification. Any release triggered
-+    // by Cobalt is then ordered after ownership reaches the display thread.
++    // Cobalt can start its clock as soon as the first output arrives.
++    // Advertise each picture from the display FIFO after the initial
++    // swapchain and staged draw. Keep filling the decoder during setup.
++    if (frame != 0L) decoded++
 +    display.post {
 +      pending[id] = Picture(frame, time)
-+      stageNext(gen)
++      guarded {
++        stageNext(gen)
++        if (gen == generation && !closed.get())
++          event(3, gen) { writeInt(id); writeLong(time); writeInt(flags) }
++      }
 +    }
-+    if (frame != 0L) decoded++
-+    event(3) { writeInt(id); writeLong(time); writeInt(flags) }
 +  }
 +
 +  // Never wait for a free output inside a Binder call. Releasing a picture
@@ -2271,10 +2275,10 @@ index 0000000..5d05898
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt b/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt
 new file mode 100644
-index 0000000..f16f154
+index 0000000..2353367
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,73 @@
 +package app.hdrtube.decoder
 +
 +import kotlin.math.abs
@@ -2285,6 +2289,12 @@ index 0000000..f16f154
 + * supply samples. Untimed HLS live continues to use its own live edge.
 + */
 +internal class VideoDeadline {
++  companion object {
++    private const val LOOKAHEAD_NS = 90_000_000L
++    // Count every 60 Hz timestamp in the lookahead, even when the first
++    // one is due immediately after the renderer wakes.
++    const val PENDING_FRAMES = ((LOOKAHEAD_NS * 60 + 999_999_999L) / 1_000_000_000L).toInt()
++  }
 +  private class Anchor(val mediaUs: Long, val clockNs: Long, val speed: Float) {
 +    fun at(timeUs: Long) = clockNs + ((timeUs - mediaUs) * (1000.0 / speed)).toLong()
 +  }
@@ -2339,7 +2349,7 @@ index 0000000..f16f154
 +    val target = a.at(timeUs)
 +    // Preroll may decode a keyframe several seconds early. Do not enqueue
 +    // that future timestamp or a stale timestamp into the Android compositor.
-+    return if (target - now in 1..90_000_000L) target else 0L
++    return if (target - now in 1..LOOKAHEAD_NS) target else 0L
 +  }
 +}
 diff --git a/app/src/main/java/app/hdrtube/render/DetailTexture.kt b/app/src/main/java/app/hdrtube/render/DetailTexture.kt
@@ -2436,10 +2446,10 @@ index 0000000..de5a546
 +  }
 +}
 diff --git a/app/src/main/java/app/hdrtube/render/HdrVideoView.kt b/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
-index 52bc7b8..12fe4de 100644
+index 52bc7b8..8ba4334 100644
 --- a/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
 +++ b/app/src/main/java/app/hdrtube/render/HdrVideoView.kt
-@@ -17,15 +17,18 @@ import android.util.Log
+@@ -17,15 +17,19 @@ import android.util.Log
  import android.view.Surface
  import android.view.SurfaceHolder
  import android.view.SurfaceView
@@ -2452,6 +2462,7 @@ index 52bc7b8..12fe4de 100644
  import app.hdrtube.decoder.HdrStaticInfo
  import app.hdrtube.decoder.Transfer
 +import app.hdrtube.decoder.TegraVp9
++import app.hdrtube.decoder.VideoDeadline
  import java.nio.ByteBuffer
  import java.nio.ByteOrder
 -import java.util.concurrent.atomic.AtomicReference
@@ -2459,7 +2470,7 @@ index 52bc7b8..12fe4de 100644
 
  /**
   * SurfaceView that displays [HdrFrame]s with OpenGL ES 3.
-@@ -54,6 +57,8 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -54,6 +58,8 @@ class HdrVideoView @JvmOverloads constructor(
      val transfer: Transfer?,
      val hdrInfo: HdrStaticInfo?,
      val error: String?,
@@ -2468,12 +2479,12 @@ index 52bc7b8..12fe4de 100644
    )
 
    var outputPreference = OutputPreference.AUTO
-@@ -82,9 +87,20 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -82,9 +88,20 @@ class HdrVideoView @JvmOverloads constructor(
    // URGENT_DISPLAY: presenting a frame on time must win over decoding the next ones.
    private val renderThread = HandlerThread("HdrTube:GL", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
    private val handler = Handler(renderThread.looper)
 -  private val pending = AtomicReference<VideoDecoderOutputBuffer?>(null)
-+  private val pending = ArrayDeque<VideoDecoderOutputBuffer>(3)
++  private val pending = ArrayDeque<VideoDecoderOutputBuffer>(VideoDeadline.PENDING_FRAMES)
 +  @Volatile private var released = false
 +  @Volatile var presentationFailed = false
 +    private set
@@ -2491,7 +2502,7 @@ index 52bc7b8..12fe4de 100644
 
    @Volatile var status = Status(false, false, false, "-", 0, 0, 0f, null, null, null)
      private set
-@@ -103,7 +119,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -103,7 +120,7 @@ class HdrVideoView @JvmOverloads constructor(
      holder.setFormat(if (useHdr) PixelFormat.RGBA_1010102 else PixelFormat.RGBA_8888)
      requestedHdr = useHdr
      val probe = if (preferDirect && useHdr && NativeDecoder.isAvailable) {
@@ -2500,7 +2511,7 @@ index 52bc7b8..12fe4de 100644
      } else 0
      direct = probe and 3 == 3
      if (preferDirect && useHdr) Log.i(TAG, "direct display path: probe=$probe, using=${direct}")
-@@ -132,8 +148,12 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -132,8 +149,12 @@ class HdrVideoView @JvmOverloads constructor(
      if (contentW <= 0 || contentH <= 0 || vw <= 0 || vh <= 0) return
      // Largest scale-down that still holds the whole video at full resolution.
      val s = minOf(vw.toFloat() / contentW, vh.toFloat() / contentH)
@@ -2515,7 +2526,7 @@ index 52bc7b8..12fe4de 100644
    }
 
    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-@@ -142,45 +162,86 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -142,45 +163,94 @@ class HdrVideoView @JvmOverloads constructor(
    }
 
    // VideoDecoderOutputBufferRenderer: called on the playback thread when a frame is due.
@@ -2528,14 +2539,20 @@ index 52bc7b8..12fe4de 100644
 +      outputBuffer.release()
 +      return
 +    }
-+    // Media3 may deliver two future frames in one wake-up. They have separate
-+    // compositor deadlines and must not overwrite one another in a single slot.
-+    // Bound backlog to two refreshes beyond the front picture. Untimed paths
-+    // retain their existing newest-frame behavior.
-+    val limit = if (outputBuffer is HdrFrame && outputBuffer.deadlineNs > 0L) 3 else 1
++    // A single Media3 wakeup can deliver the full presentation window.
++    // These are existing decoder buffers, each with a distinct deadline.
++    // Untimed playback still needs only the newest available picture.
++    val limit = if (outputBuffer is HdrFrame && outputBuffer.deadlineNs > 0L)
++      VideoDeadline.PENDING_FRAMES else 1
 +    val post = pending.isEmpty()
 +    while (pending.size >= limit) {
-+      pending.removeFirst().release()
++      val old = pending.removeFirst()
++      val deadline = (old as? HdrFrame)?.deadlineNs ?: 0L
++      if (deadline > 0) {
++        lastReplacedLeadMs = (deadline - System.nanoTime()) / 1_000_000L
++        lastReplacementLimit = limit
++      }
++      old.release()
        droppedBeforeRender++
      }
 -    handler.post(drawRunnable)
@@ -2545,6 +2562,8 @@ index 52bc7b8..12fe4de 100644
 
 -  private var droppedBeforeRender = 0L
 +  @Volatile private var droppedBeforeRender = 0L
++  @Volatile private var lastReplacedLeadMs = 0L
++  @Volatile private var lastReplacementLimit = 0
    private val drawRunnable = Runnable { drawPending() }
 
 +  private fun clearPending() {
@@ -2628,7 +2647,7 @@ index 52bc7b8..12fe4de 100644
    }
 
    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-@@ -193,7 +254,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -193,7 +263,7 @@ class HdrVideoView @JvmOverloads constructor(
    private fun destroyPresenter() {
      gl?.presenter = 0L
      if (presenter != 0L) {
@@ -2637,7 +2656,7 @@ index 52bc7b8..12fe4de 100644
        presenter = 0L
      }
      directActive = false
-@@ -226,8 +287,11 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -226,8 +296,11 @@ class HdrVideoView @JvmOverloads constructor(
      done.await(2, java.util.concurrent.TimeUnit.SECONDS)
    }
 
@@ -2651,7 +2670,7 @@ index 52bc7b8..12fe4de 100644
      handler.post {
        releaseGl()
        renderThread.quitSafely()
-@@ -238,7 +302,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -238,7 +311,7 @@ class HdrVideoView @JvmOverloads constructor(
      val s = surface ?: return
      if (Build.VERSION.SDK_INT >= 30 && contentFrameRate > 0f && s.isValid) {
        val fps = contentFrameRate
@@ -2660,7 +2679,15 @@ index 52bc7b8..12fe4de 100644
        try {
          s.setFrameRate(contentFrameRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
        } catch (t: Throwable) {
-@@ -260,14 +324,34 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -256,18 +329,41 @@ class HdrVideoView @JvmOverloads constructor(
+     val s = String.format(java.util.Locale.US, "draw avg %.1f ms, max %.1f ms (%d frames)",
+       if (drawCount > 0) drawMsSum / drawCount else 0f, drawMsMax, drawCount)
+     drawMsSum = 0f; drawMsMax = 0f; drawCount = 0
+-    return s
++    val limit = lastReplacementLimit
++    if (limit == 0) return s
++    lastReplacementLimit = 0
++    return "$s, replaced timed frame lead=${lastReplacedLeadMs}ms limit=$limit"
    }
 
    private fun drawPending() {
@@ -2701,7 +2728,7 @@ index 52bc7b8..12fe4de 100644
        state.viewW = maxOf(1, surfaceW)
        state.viewH = maxOf(1, surfaceH)
        if (state.presenter != 0L) {
-@@ -277,22 +361,29 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -277,22 +373,29 @@ class HdrVideoView @JvmOverloads constructor(
            state = fallBackToWindowGl() ?: return
            state.draw(buffer)
          } else if (state.renderedFrames % 300 == 0L && state.renderedFrames > 0) {
@@ -2736,7 +2763,7 @@ index 52bc7b8..12fe4de 100644
    private fun updateStatus(state: GlState?, error: String?) {
      status = Status(
        hdrSurface = state?.hdr ?: false,
-@@ -305,6 +396,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -305,6 +408,7 @@ class HdrVideoView @JvmOverloads constructor(
        transfer = state?.lastTransfer,
        hdrInfo = state?.currentHdrInfo,
        error = error ?: state?.initError,
@@ -2744,7 +2771,7 @@ index 52bc7b8..12fe4de 100644
      )
    }
 
-@@ -326,7 +418,49 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -326,7 +430,49 @@ class HdrVideoView @JvmOverloads constructor(
      var presenter = 0L
      var directDropped = 0L
      private val mdArray = FloatArray(12)
@@ -2795,7 +2822,7 @@ index 52bc7b8..12fe4de 100644
      private val textures = IntArray(3)
      private val texSizes = Array(3) { IntArray(2) }
      var viewW = 1
-@@ -335,6 +469,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -335,6 +481,7 @@ class HdrVideoView @JvmOverloads constructor(
      private var frameH = 0
      private var haveFrame = false
      var renderedFrames = 0L
@@ -2803,7 +2830,7 @@ index 52bc7b8..12fe4de 100644
      var lastUploadMs = 0f
      var lastTransfer: Transfer? = null
      var currentHdrInfo: HdrStaticInfo? = null
-@@ -344,7 +479,9 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -344,7 +491,9 @@ class HdrVideoView @JvmOverloads constructor(
      private var lastBt2020 = true
 
      init {
@@ -2814,7 +2841,7 @@ index 52bc7b8..12fe4de 100644
        GLES30.glGenTextures(3, textures, 0)
        for (t in textures) {
          GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t)
-@@ -369,10 +506,17 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -369,10 +518,17 @@ class HdrVideoView @JvmOverloads constructor(
        viewH = maxOf(1, h)
      }
 
@@ -2834,7 +2861,7 @@ index 52bc7b8..12fe4de 100644
          GLES30.glCompileShader(s)
          val ok = IntArray(1)
          GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
-@@ -381,7 +525,7 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -381,7 +537,7 @@ class HdrVideoView @JvmOverloads constructor(
        }
        val p = GLES30.glCreateProgram()
        GLES30.glAttachShader(p, compile(GLES30.GL_VERTEX_SHADER, Shaders.VERTEX))
@@ -2843,7 +2870,7 @@ index 52bc7b8..12fe4de 100644
        GLES30.glBindAttribLocation(p, 0, "aPos")
        GLES30.glBindAttribLocation(p, 1, "aTex")
        GLES30.glLinkProgram(p)
-@@ -389,9 +533,9 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -389,9 +545,9 @@ class HdrVideoView @JvmOverloads constructor(
        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
        if (ok[0] == 0) throw IllegalStateException("link: " + GLES30.glGetProgramInfoLog(p))
        GLES30.glUseProgram(p)
@@ -2856,7 +2883,7 @@ index 52bc7b8..12fe4de 100644
        uniforms = intArrayOf(
          GLES30.glGetUniformLocation(p, "uLumaSize"),
          GLES30.glGetUniformLocation(p, "uChromaSize"),
-@@ -417,7 +561,43 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -417,7 +573,43 @@ class HdrVideoView @JvmOverloads constructor(
        if (haveFrame) drawQuad() else clear()
      }
 
@@ -2901,7 +2928,7 @@ index 52bc7b8..12fe4de 100644
      private fun ensureTexture(i: Int, w: Int, h: Int) {
        GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + i)
        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[i])
-@@ -433,19 +613,51 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -433,19 +625,51 @@ class HdrVideoView @JvmOverloads constructor(
 
      /** Uploads and shows a frame. NativeDecoder.HW_OK, HW_DROPPED, or < 0 if the direct path failed. */
      fun draw(buffer: VideoDecoderOutputBuffer): Int {
@@ -2960,7 +2987,7 @@ index 52bc7b8..12fe4de 100644
          for (i in 0..2) {
            ensureTexture(i, strides[i] / 2, heights[i])
            planes[i].position(0)
-@@ -468,35 +680,41 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -468,35 +692,41 @@ class HdrVideoView @JvmOverloads constructor(
          if (hdr && info != null && !offscreen) applyMetadata(info)
        }
        haveFrame = true
@@ -3022,7 +3049,7 @@ index 52bc7b8..12fe4de 100644
      }
 
      /** Quad half-extents that letterbox the frame into the view. */
-@@ -506,14 +724,14 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -506,14 +736,14 @@ class HdrVideoView @JvmOverloads constructor(
        return if (frameAspect > viewAspect) 1f to viewAspect / frameAspect else frameAspect / viewAspect to 1f
      }
 
@@ -3039,7 +3066,7 @@ index 52bc7b8..12fe4de 100644
      }
 
      private val quad = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-@@ -568,6 +786,10 @@ class HdrVideoView @JvmOverloads constructor(
+@@ -568,6 +798,10 @@ class HdrVideoView @JvmOverloads constructor(
      }
 
      fun release() {
@@ -4488,10 +4515,10 @@ index 0000000..9c59bbf
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..07e95c8
+index 0000000..9f76fcf
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,222 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -4606,7 +4633,9 @@ index 0000000..07e95c8
 +    val ctx = requireNotNull(context)
 +    if (method == "hdr") {
 +      val prefs = Prefs(ctx)
-+      val result = runCatching { resolve(arg, prefs, embedded = true) }.getOrNull() ?: return null
++      val result = runCatching { resolve(arg, prefs, embedded = true) }.onFailure {
++        Log.i("ShieldHDR", "Source lookup failed: ${it.javaClass.simpleName}")
++      }.getOrNull() ?: return null
 +      val video = result.video
 +      val live = result.live
 +      val cap = prefs.maxHeight.takeIf { it > 0 } ?: 2160
@@ -5561,7 +5590,7 @@ index 0000000..d33d678
 +  }
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/YouTube.kt b/app/src/main/java/app/hdrtube/yt/YouTube.kt
-index 011d51d..662b645 100644
+index 011d51d..53e3e3c 100644
 --- a/app/src/main/java/app/hdrtube/yt/YouTube.kt
 +++ b/app/src/main/java/app/hdrtube/yt/YouTube.kt
 @@ -60,6 +60,8 @@ data class AdaptiveFormat(
@@ -5573,7 +5602,17 @@ index 011d51d..662b645 100644
  ) {
    val isVideo get() = mimeType.startsWith("video/")
    val isAudio get() = mimeType.startsWith("audio/")
-@@ -305,6 +307,7 @@ object YouTube {
+@@ -228,6 +230,9 @@ object YouTube {
+     val playability = response.getObject("playabilityStatus")
+     val status = playability.getString("status", "OK")
+     if (!status.equals("OK", ignoreCase = true)) {
++      // Keep URLs, identifiers and account-specific error text out of logs.
++      val state = status.takeIf { it.matches(Regex("[A-Z_]{1,40}")) } ?: "UNKNOWN"
++      android.util.Log.i("ShieldHDR", "Video playability $state")
+       throw PlaybackException(playability.getString("reason") ?: "Video unavailable ($status)")
+     }
+     val vd = response.getObject("videoDetails")
+@@ -305,6 +310,7 @@ object YouTube {
          audioTrackName = audioTrack.getString("displayName"),
          isDrc = f.getBoolean("isDrc", false),
          transfer = trc,
@@ -5653,10 +5692,10 @@ index 0000000..9d88376
 +}
 diff --git a/app/src/test/java/app/hdrtube/DirectVp9Test.kt b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
 new file mode 100644
-index 0000000..ce4e730
+index 0000000..0652f36
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,170 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
@@ -5692,6 +5731,7 @@ index 0000000..ce4e730
 +      var waiting = -1L
 +      val close = CountDownLatch(1)
 +      val firstStage = CountDownLatch(1)
++      val outputReady = CountDownLatch(1)
 +      var draining = false
 +      @Implementation @JvmStatic fun nOpen(width: Int, height: Int, threads: Int): Long {
 +        events.add("open ${width}x$height")
@@ -5714,7 +5754,10 @@ index 0000000..ce4e730
 +      @Implementation @JvmStatic fun nFlush(ctx: Long) { events.add("flush"); waiting = -1L; draining = false }
 +      @Implementation @JvmStatic fun nClose(ctx: Long) { events.add("close"); close.countDown() }
 +      @Implementation @JvmStatic fun nReleaseHeld(handle: Long) { events.add("release $handle") }
-+      @Implementation @JvmStatic fun nOpenOutput(ctx: Long, surface: Surface, fps: Float, metadata: FloatArray?) = 1
++      @Implementation @JvmStatic fun nOpenOutput(ctx: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int {
++        check(outputReady.await(2, TimeUnit.SECONDS))
++        return 1
++      }
 +      @Implementation @JvmStatic fun nStage(handle: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int {
 +        firstStage.countDown()
 +        return 1
@@ -5782,6 +5825,12 @@ index 0000000..ce4e730
 +      command(2,gen) { writeInt(slot); writeInt(3); writeInt(9); writeLong(pts); writeInt(1) }
 +      if (id < 2) expect("$gen format 3840x2160")
 +      expect("$gen input $slot")
++      if (id == 0) {
++        // A cold display pipeline is still opening. A config packet
++        // proves that decode kept working before any output was advertised.
++        command(2,gen) { writeInt(6); writeInt(0); writeInt(0); writeLong(0); writeInt(2) }
++        try { expect("$gen input 6") } finally { Gpu.outputReady.countDown() }
++      }
 +      expect("$gen out $id $pts")
 +    }
 +    try {
@@ -6446,6 +6495,65 @@ index 0000000..95130e1
 +      fresh.copy(codecs = "vp09.00.51.08"), fresh.copy(mimeType = "video/mp4"))) {
 +      reject(video.copy(formats = listOf(other)))
 +    }
++  }
++}
+diff --git a/app/src/test/java/app/hdrtube/RenderQueueTest.kt b/app/src/test/java/app/hdrtube/RenderQueueTest.kt
+new file mode 100644
+index 0000000..c1491d3
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/RenderQueueTest.kt
+@@ -0,0 +1,53 @@
++package app.hdrtube
++
++import androidx.test.core.app.ApplicationProvider
++import app.hdrtube.decoder.HdrFrame
++import app.hdrtube.decoder.VideoDeadline
++import app.hdrtube.render.HdrVideoView
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [34])
++class RenderQueueTest {
++  @Test fun oneBurstKeepsAllDistinctUpcomingSixtyHertzFrames() {
++    val view = HdrVideoView(ApplicationProvider.getApplicationContext())
++    val clock = VideoDeadline()
++    val start = System.nanoTime()
++    val retired = mutableListOf<Int>()
++    clock.sample(1000, 1f, true, start)
++    // Hold the consumer lock across a single playback-thread wakeup.
++    synchronized(view) {
++      try {
++        repeat(6) { i ->
++          val pts = 1_002_000L + (i*1_000_000L)/60L
++          val stamp = clock.target(pts, start)
++          assertTrue(stamp > start)
++          view.setOutputBuffer(HdrFrame { retired.add(i) }.also { it.timeUs = pts; it.deadlineNs = stamp })
++        }
++        assertTrue("Released scheduled frame(s) $retired", retired.isEmpty())
++      } finally {
++        view.release()
++      }
++    }
++    assertEquals((0..5).toList(), retired)
++  }
++
++  @Test fun untimedFramesStillReplaceTheirPredecessorsAndReleaseExactlyOnce() {
++    val view = HdrVideoView(ApplicationProvider.getApplicationContext())
++    val retired = mutableListOf<Int>()
++    synchronized(view) {
++      try {
++        repeat(3) { i -> view.setOutputBuffer(HdrFrame { retired.add(i) }) }
++        assertEquals(listOf(0, 1), retired)
++      } finally {
++        view.release()
++      }
++    }
++    assertEquals(listOf(0, 1, 2), retired)
 +  }
 +}
 diff --git a/app/src/test/java/app/hdrtube/ShaderCacheTest.kt b/app/src/test/java/app/hdrtube/ShaderCacheTest.kt

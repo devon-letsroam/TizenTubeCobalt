@@ -60,10 +60,10 @@ vec4 filter8(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h, int
     vec4 rounded=fromTexture ? sum*65535.0+0.501953125 : sum+0.5;
     return clamp(rounded, 0.0, 1023.0);
 }
-vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, vec2 invSize, bool inside) {
+vec4 horizontal(vec4 a, vec4 mid, vec4 e, int k) {
     uint lane=gl_SubgroupInvocationID;
 #if TILE==4
-    vec4 c=quad(index,p+ivec2(4,0),low,high,invSize,inside);
+    vec4 c=mid;
     vec4 b=subgroupShuffleXor((lane&1u)==0?c:a,1u);
     vec4 d=subgroupShuffleXor((lane&1u)==0?e:c,1u);
 #else
@@ -74,6 +74,14 @@ vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, ve
 #endif
     return filter8(a,vec4(a.y,b.x,a.w,b.z),b,vec4(b.y,c.x,b.w,c.z),
                    c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k,true);
+}
+vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, vec2 invSize, bool inside) {
+#if TILE==4
+    vec4 mid=quad(index,p+ivec2(4,0),low,high,invSize,inside);
+#else
+    vec4 mid=vec4(0);
+#endif
+    return horizontal(a,mid,e,k);
 }
 vec4 down(vec4 a, int j, int k) {
 #if TILE == 16
@@ -104,18 +112,40 @@ vec4 down(vec4 a, int j, int k) {
 }
 
 #ifdef DIRECT_INTER
+// One sampler choice and one normalized position cover all samples.
+void neighbors(sampler2D src, vec2 p, out vec4 a, out vec4 mid, out vec4 e) {
+    a=textureGatherOffset(src,p,ivec2(-4,0)).wzxy;
+    e=textureGatherOffset(src,p,ivec2(4,0)).wzxy;
+#if TILE==4
+    mid=textureGather(src,p).wzxy;
+#else
+    mid=vec4(0);
+#endif
+}
 // Precomputed commands already include the gather-center offset.
 ivec4 interior(int index, ivec2 origin, int cx, int cy, int lane) {
     if (cy==0 && lane>=W*W) return ivec4(0);
-    vec2 invSize=1.0 / vec2(width,height*3/2);
+    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
     ivec2 p=origin+2*ivec2(lane%W,lane/W);
-    vec4 a=gatherAt(index,vec2(p)*invSize).wzxy;
+    vec4 a;
     if (cx!=0) {
-        vec4 e=gatherAt(index,vec2(p+ivec2(8,0))*invSize).wzxy;
-        a=across(a,e,cx*4,index,p-1,ivec2(0),ivec2(0),invSize,true);
-    } else a=a*65535.0+0.5;
+        vec2 uv=vec2(p+ivec2(4,0))*invSize;
+        vec4 mid,e;
+        if (index==0) neighbors(ref0,uv,a,mid,e);
+        else if (index==1) neighbors(ref1,uv,a,mid,e);
+        else neighbors(ref2,uv,a,mid,e);
+        a=horizontal(a,mid,e,cx*4);
+    } else a=gatherAt(index,vec2(p)*invSize).wzxy*65535.0+0.5;
     if (cy==0) return ivec4(a);
-    return ivec4(down(floor(a),lane,cy*4));
+    a=floor(a);
+#if TILE==16
+    // The three subgroups share the same precomputed motion record.
+    // Uniform cy keeps the whole workgroup together at this barrier.
+    tmp[lane]=a;
+    barrier();
+    if (lane>=W*W) return ivec4(0);
+#endif
+    return ivec4(down(a,lane,cy*4));
 }
 #endif
 
@@ -128,7 +158,7 @@ ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high,
     ivec2 start=origin-3*radius;
     ivec2 size=TILE+8*radius;
     bool inside=all(greaterThanEqual(start,low)) && all(lessThanEqual(start+size-1,high));
-    vec2 invSize=1.0 / vec2(width,height*3/2);
+    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
     if (phase.y==0 && lane>=W*W) return ivec4(0);
     ivec2 p=start+stepXY;
     vec4 a=quad(index,p,low,high,invSize,inside);
@@ -164,8 +194,20 @@ void main() {
     int refA = int((a>>24)&3u), refB = int((a>>26)&3u);
     ivec4 value;
 #ifdef DIRECT_INTER
-    ivec2 origin=ivec2(cmd.y&65535u,cmd.y>>16);
-    value=interior(refA,origin,int(cmd.z&255u),int(cmd.z>>8),lane);
+#if TILE==16
+    if (refB!=3) {
+        if (lane>=W*W) return;
+        vec2 invSize=intBitsToFloat(ivec2(p1,p2));
+        vec2 p=vec2(pos+1+2*ivec2(lane%W,lane/W))*invSize;
+        ivec4 a0=ivec4(gatherAt(refA,p)*65535.0+0.5);
+        ivec4 a1=ivec4(gatherAt(refB,p)*65535.0+0.5);
+        value=((a0+a1+1)>>1).wzxy;
+    } else
+#endif
+    {
+        ivec2 origin=ivec2(cmd.y&65535u,cmd.y>>16);
+        value=interior(refA,origin,int(cmd.z&255u),int(cmd.z>>8),lane);
+    }
 #else
     {
         bool uv = pos.y>=height;
@@ -200,8 +242,11 @@ void main() {
             uint v=data[j],w=data[j+(stride>>1)];
             value+=ivec4(v&65535u,v>>16,w&65535u,w>>16)-2048;
         }
+        // References and both filters already produce 10-bit values.
+        // Only a nonzero residual can move samples outside that range.
+        value=clamp(value,0,1023);
     }
-    uvec4 v=uvec4(clamp(value,0,1023));
+    uvec4 v=uvec4(value);
 #if TILE>=16
     // Exchange the odd and even columns of neighboring half-rows. Each
     // store now covers contiguous pixels instead of alternate columns.

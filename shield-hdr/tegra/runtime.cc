@@ -144,7 +144,7 @@ struct Programs {
     VkDescriptorSetLayout bindings{},motionBindings{};
     VkPipelineLayout pipelineLayout{};
     VkSampler nearest{},linear{};
-    VkPipeline programs[11]{};
+    VkPipeline programs[12]{};
 #ifdef TEGRA_PLAYER
     static_assert(std::size(compiledShaders) == sizeof(programs) / sizeof(*programs),
                   "shader table and runtime pipeline counts must match");
@@ -166,6 +166,14 @@ class Translator : private Programs {
     // VP9 reconstructs full 8x8 luma blocks, including the padded right
     // edge. Reference sampling and presentation stop at the visible width.
     int w,h,visibleWidth,cols,rows,capacity;
+    // Inter dispatches reserve p1/p2 for the normalized-coordinate scale.
+    static int inverseBits(int size) {
+        float scale=1.0f/size;
+        int bits;
+        memcpy(&bits,&scale,sizeof(bits));
+        return bits;
+    }
+    const int invW=inverseBits(w),invH=inverseBits(h*3/2);
     bool verify,decodeOnly;
     bool trace=getenv("TR_TRACE");
     std::array<Frame,slots> ring;
@@ -452,6 +460,7 @@ class Translator : private Programs {
         pipeline(8,"narrow.spv",cache.handle);
         pipeline(9,"direct4.spv",cache.handle);
         pipeline(10,"direct8.spv",cache.handle);
+        pipeline(11,"direct16.spv",cache.handle);
         if (saved) {
             size_t bytes=0;
             saved->clear();
@@ -632,7 +641,7 @@ class Translator : private Programs {
             const int start=first-f.motionBase;
             const int n=std::min(count,(motionWords-start)/4);
             require(start>=0 && n>0,"motion command window");
-            dispatch(f.cmd,{w,h,start,n,visibleWidth},k==0?(n+1)/2:n);
+            dispatch(f.cmd,{w,h,start,n,visibleWidth,invW,invH},k==0?(n+1)/2:n);
             first+=n*4;
             count-=n;
         }
@@ -701,9 +710,9 @@ class Translator : private Programs {
                 if (!count) continue;
                 sizes[k]+=count;
                 range(f.input,first,first+count*4);
-                // Small direct spans contain only single-reference interior
-                // records. Their spills keep the general motion format.
-                const int pipeline=k<2 ? k+9 : k;
+                // Interior records include stationary pairs for 16x16.
+                // Their spills keep the general motion format.
+                const int pipeline=k+9;
                 if (bound!=pipeline) {
                     vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[pipeline]);
                     bound=pipeline;

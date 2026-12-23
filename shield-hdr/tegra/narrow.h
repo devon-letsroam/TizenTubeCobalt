@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 // A complete 8x8 footprint at an 8-pixel edge intersection consists of

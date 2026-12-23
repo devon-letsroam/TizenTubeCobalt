@@ -338,19 +338,19 @@ static av_noinline int tr_dct16_half(uint16_t *dst, int32_t *coeff, int bytes) {
 }
 
 
-static av_always_inline int tr_dc(int32_t coeff)
+static av_always_inline int tr_dc(int32_t coeff, int shift)
 {
     int64_t dc = coeff;
     dc = (dc * 11585 + 8192) >> 14;
     dc = (dc * 11585 + 8192) >> 14;
-    return (dc + 32) >> 6;
+    return (dc + (1 << (shift-1))) >> shift;
 }
 
 static av_noinline int tr_reduced(uint16_t *restrict dst, int32_t *restrict coeff, int tx, int eob, int bytes)
 {
     int n = 4 << tx;
     if (eob == 1) {
-        int v = av_clip(2048 + tr_dc(*coeff), 0, 4095);
+        int v = av_clip(2048 + tr_dc(*coeff, 6), 0, 4095);
         *coeff = 0;
         if (v == 2048) return -1;
         if (bytes && v >= 1920 && v <= 2175) {
@@ -465,6 +465,12 @@ static int tr_residual(TrTile *t, VP9TileData *td, int plane, int tx, int type,
     int16_t *base = plane ? td->uvblock[plane - 1] : td->block;
     int dim = 4 << tx;
     int cols = (w + dim - 1) >> (2 + tx);
+    // A 16x16 motion job can cover four empty 8x8 transforms.
+    // Check their own EOB bytes without reading unused padding.
+    if (tx == TX_8X8 && side == 16 && !((w | h) & 15)) {
+        int i = ((y >> 3) * cols + (x >> 3)) << 2, j = i + 4*cols;
+        if (!(ends[i] | ends[i+4] | ends[j] | ends[j+4])) return 0;
+    }
     int offset = 0;
     for (int j = y; j < FFMIN(y + side, h); j += dim) {
         for (int i = x; i < FFMIN(x + side, w); i += dim) {
@@ -516,13 +522,16 @@ static av_always_inline void tr_inter(TrTile *t, int k, uint32_t a, uint32_t b, 
 
 // A single-reference tile whose entire footprint is in one plane can
 // use the same precomputed gather centers and tap indices as a 32x32.
-// Only those commands enter the small direct spans. Keep the general
+// Only those commands enter the 4/8/16 direct spans. Keep the general
 // format for borders, compound motion, and any spill into a batch.
-static av_always_inline void tr_small(TrTile *t, int visible_width, int k, uint32_t a,
+static av_always_inline void tr_pred(TrTile *t, int visible_width, int k, uint32_t a,
                                       uint32_t mv0, uint32_t mv1, uint32_t residual)
 {
-    if (k >= 2) {
-        tr_inter(t, k, a, mv0, mv1, residual);
+    // A complete uncropped 16x16 with two stationary references can
+    // read both frames at its output coordinates. Zero motion also
+    // retains the original command format if this direct span fills.
+    if (k==2 && !(mv0 | mv1) && ((a >> 26) & 3) != 3 && visible_width == t->width) {
+        tr_inter(t, k, a, 0, 0, residual);
         return;
     }
     if (t->next[k] < t->end[k] && ((a >> 26) & 3) == 3) {
@@ -589,7 +598,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
         int d = 4 << batch;
         for (int y = 0; y < h; y += d)
             for (int x = 0; x < w; x += d)
-                tr_small(t, td->s->w, batch, origin + (y << 12) + x, mv0, mv1, 0);
+                tr_pred(t, td->s->w, batch, origin + (y << 12) + x, mv0, mv1, 0);
         return 0;
     }
 
@@ -607,7 +616,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
             // repeated signed-byte row. No new upload and no shader branch.
             if (eob == 1) {
                 int32_t *coeff = (int32_t *)(base + idx * 32);
-                int delta = tr_dc(*coeff);
+                int delta = tr_dc(*coeff, 6);
                 if ((unsigned)(delta + 128) < 256) {
                     *coeff = 0;
                     if (delta)
@@ -639,15 +648,58 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
                 tr_inter(t, 3, a, source + (y << 16) + x, phases, payload);
                 continue;
             }
-            tr_inter(t, 2, a, mv0, mv1, payload);
+            tr_pred(t, td->s->w, 2, a, mv0, mv1, payload);
             if (n == 32) {
-                tr_inter(t, 2, a + 16, mv0, mv1, payload + dx);
-                tr_inter(t, 2, a + (16 << 12), mv0, mv1, payload + 32*dx);
-                tr_inter(t, 2, a + (16 << 12) + 16, mv0, mv1, payload + 33*dx);
+                tr_pred(t, td->s->w, 2, a + 16, mv0, mv1, payload + dx);
+                tr_pred(t, td->s->w, 2, a + (16 << 12), mv0, mv1, payload + 32*dx);
+                tr_pred(t, td->s->w, 2, a + (16 << 12) + 16, mv0, mv1, payload + 33*dx);
             }
         }
     }
     return 0;
+}
+
+// Skipped square blocks have one motion vector, no residual, and one
+// output command per plane. Both chroma planes share the same footprint.
+// The luma footprint lies inside twice that chroma footprint. Per axis,
+// an integral chroma motion doubles exactly. For fractional chroma the
+// luma start is 3, 4 or 7 samples after twice the chroma start and its
+// added halo is at most 8 samples, within the doubled 16-sample halo.
+static av_always_inline int tr_skip_square(TrTile *t, const VP9TileData *td, uint32_t flags)
+{
+    const VP9Block *b = td->b;
+    const VP9Context *s = td->s;
+    int k = b->bs == BS_8x8 ? 0 : b->bs == BS_16x16 ? 1 : 2;
+    int n = 4 << k;
+    if (td->col + (1 << k) > s->cols || td->row + (1 << k) > s->rows ||
+        t->end[k] - t->next[k] < 8 || t->end[k+1] - t->next[k+1] < 4)
+        return 0;
+    int x = td->col * 4, y = td->row * 4;
+    int mx = b->mv[0][0].x, my = b->mv[0][0].y;
+    int px = mx & 15, py = my & 15;
+    int sx = x + (mx >> 4) - (px ? 3 : 0);
+    int sy = y + (my >> 4) - (py ? 3 : 0);
+    if (sx < 0 || sy < 0 || sx + n + (px ? 8 : 0) > (s->w >> 1) ||
+        sy + n + (py ? 8 : 0) > (t->height >> 1))
+        return 0;
+    int lx = 2*x + (mx >> 3) - ((px & 7) ? 3 : 0);
+    int ly = 2*y + (my >> 3) - ((py & 7) ? 3 : 0);
+    unsigned kernel = (flags >> 28) * 32;
+    uint32_t cp = (px ? kernel + px*2 : 0) | ((py ? kernel + py*2 : 0) << 8);
+    uint32_t lp = ((px & 7) ? kernel + (px & 7)*4 : 0) |
+                  (((py & 7) ? kernel + (py & 7)*4 : 0) << 8);
+    uint32_t ydst = flags | (y << 13) | (x << 1);
+    uint32_t ysrc = (lx + 1) | ((ly + 1) << 16);
+    uint32_t udst = flags | ((y + t->height) << 12) | x;
+    uint32_t usrc = (sx + 1) | ((sy + t->height + 1) << 16);
+    unsigned offset = t->width >> 1;
+    uint32_t *uv = t->next[k], *luma = t->next[k+1];
+    luma[0] = ydst; luma[1] = ysrc; luma[2] = lp; luma[3] = 0;
+    uv[0] = udst; uv[1] = usrc; uv[2] = cp; uv[3] = 0;
+    uv[4] = udst + offset; uv[5] = usrc + offset; uv[6] = cp; uv[7] = 0;
+    t->next[k] = uv + 8;
+    t->next[k+1] = luma + 4;
+    return 1;
 }
 
 static int tr_record(VP9TileData *td)
@@ -662,6 +714,10 @@ static int tr_record(VP9TileData *td)
             return AVERROR(ENOSYS);
         flags = (b->ref[0] << 24) | ((b->comp ? b->ref[1] : 3) << 26) |
                 ((uint32_t)b->filter << 28);
+        if (b->skip && !b->comp &&
+            (b->bs == BS_8x8 || b->bs == BS_16x16 || b->bs == BS_32x32) &&
+            tr_skip_square(t, td, flags))
+            return 0;
     }
     for (int p = 0; p < 3; ++p) {
         int uv = !!p, scale = 8 >> uv;
@@ -683,6 +739,24 @@ static int tr_record(VP9TileData *td)
                                  b->comp ? tr_motion(b, 1, 0, 0, 0) : 0);
             if (status < 0) return status;
             continue;
+        }
+        // One 4x4 or 8x8 inter transform can be the whole plane of
+        // this block. Zero/DC-only residuals need no scratch allocation.
+        if (!b->intra && b->bs <= BS_8x8 && tx < TX_16X16 && !s->s.h.lossless &&
+            w == (4 << tx) && h == w) {
+            int eob = uv ? td->uveob[p-1][0] : td->eob[0];
+            if (eob <= 1) {
+                int32_t *coeff = (int32_t *)(uv ? td->uvblock[p-1] : td->block);
+                int dc = eob ? tr_dc(*coeff, 4 + tx) : 0;
+                if ((unsigned)(dc + 128) < 256) {
+                    if (eob) *coeff = 0;
+                    uint32_t r = dc ? 0x80000000u | (TR_DC_BASE + 4 * (uint8_t)dc) : 0;
+                    tr_pred(t, s->w, batch, flags | ox | (oy << 12),
+                            tr_motion(b, 0, 0, 0, 0),
+                            b->comp ? tr_motion(b, 1, 0, 0, 0) : 0, r);
+                    continue;
+                }
+            }
         }
         int size = 4 << batch;
         int side = b->intra ? (4 << tx) : FFMAX(4 << tx, size);
@@ -717,7 +791,7 @@ static int tr_record(VP9TileData *td)
                             payload = ((r & 0xffffff) + (sample >> (1 + packed))) |
                                       (side << 24) | ((uint32_t)packed << 31);
                         }
-                        tr_small(t, s->w, batch, flags | (ox + i) | ((oy + j) << 12),
+                        tr_pred(t, s->w, batch, flags | (ox + i) | ((oy + j) << 12),
                                 mv0, mv1, payload);
                     }
                 }

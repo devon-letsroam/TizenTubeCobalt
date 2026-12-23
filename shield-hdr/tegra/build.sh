@@ -16,7 +16,8 @@ cc="$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android30-clang"
 shaders="$ndk/shader-tools/$host"
 ff="$root/native/src/ffmpeg"
 libs="$root/native/out/arm64-v8a"
-common=(-fvisibility=hidden -O3 -mtune=cortex-a57 -march=armv8-a+crc -I"$libs/include" -I"$src")
+common=(-fvisibility=hidden -O3 -ffile-prefix-map="$root"=player -ffile-prefix-map="$src"=tegra
+        -mtune=cortex-a57 -march=armv8-a+crc -I"$libs/include" -I"$src")
 link=(-L"$libs/lib" -lavcodec -lavutil -ldav1d -llog -lm -ldl -static-libstdc++)
 python3 "$src/translate.py" "$ff"
 for name in inter4 inter8 inter16 intra filter output large; do
@@ -28,7 +29,7 @@ done
 "$shaders/spirv-val" --target-env vulkan1.1 strips.spv
 "$shaders/glslc" -O --target-env=vulkan1.1 -DFILTER_8X8 "$src/filter.comp" -o narrow.spv
 "$shaders/spirv-val" --target-env vulkan1.1 narrow.spv
-for n in 4 8; do
+for n in 4 8 16; do
     "$shaders/glslc" -O --target-env=vulkan1.1 -DTILE="$n" -DDIRECT_INTER "$src/inter.comp" -o "direct$n.spv"
     "$shaders/spirv-val" --target-env vulkan1.1 "direct$n.spv"
 done
