@@ -182,7 +182,7 @@ public final class ShieldHdr {
         return false;
     }
 
-    private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[01]:[0-9]{1,5}\"");
+    private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[012]:[0-9]{1,5}\"");
     private static final String STATE =
         "((prefer,hdr,install)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
         "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
@@ -192,7 +192,9 @@ public final class ShieldHdr {
         "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
         "window.__shieldRangeTried=true;return 'install'}"+
         "if(!prefer||!valid)return '';"+
-        "return [id,Math.max(0,Math.round(v.currentTime*1000)),+(!v.paused&&v.readyState>=2),"+
+        "const pos=Math.max(0,Math.round(v.currentTime*1000));"+
+        "const loading=pos===0&&v.readyState<2&&(!v.paused||(v.autoplay&&v.readyState===0));"+
+        "return [id,pos,loading?2:+(!v.paused&&v.readyState>=2),"+
         "Math.round(v.playbackRate*1000)].join(':')})";
 
     private void update(String value) {
@@ -219,7 +221,11 @@ public final class ShieldHdr {
         // following the player's clock through menu navigation, pauses and seeks.
         if (!opened) {
             long now = SystemClock.uptimeMillis();
-            if (!playing || pending == null || now < openAfter) {
+            // The browser can be fetching its first frame while the
+            // companion prepares frame zero. Never advance Cobalt's clock.
+            boolean loading = "2".equals(parts[2]) && "0".equals(parts[1]) &&
+                    "1000".equals(parts[3]) && pending != null && pending.getBoolean("preroll");
+            if ((!playing && !loading) || pending == null || now < openAfter) {
                 waitingForSurface = -1;
                 return;
             }

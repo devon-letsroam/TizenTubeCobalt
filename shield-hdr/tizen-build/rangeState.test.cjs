@@ -36,3 +36,13 @@ test('control actions still work while playback changes',()=>{
  assert.equal(run({id:'',relay:'SDR'}).cmd,'SDR');
  assert.equal(run({v:null,installed:false}).cmd,'install');
 });
+test('only the start of a loading video can request frame zero',()=>{
+ const initial={currentTime:0,readyState:1};
+ assert.deepEqual(run({v:initial}),{output:null,cmd:'abcdefghijk:0:2:1000'});
+ assert.equal(run({v:{...initial,paused:true}}).cmd,'abcdefghijk:0:0:1000');
+ assert.equal(run({v:{...initial,readyState:0,autoplay:true,paused:true}}).cmd,'abcdefghijk:0:2:1000');
+ assert.equal(run({v:{...initial,readyState:2}}).cmd,'abcdefghijk:0:1:1000');
+ assert.equal(run({v:{...initial,currentTime:2}}).cmd,'abcdefghijk:2000:0:1000');
+ assert.equal(run({v:initial,ad:true}).cmd,'');
+ assert.equal(run({v:initial,prefer:false}).cmd,'');
+});

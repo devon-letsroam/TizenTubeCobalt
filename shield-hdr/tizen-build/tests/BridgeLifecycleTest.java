@@ -111,6 +111,27 @@ public class BridgeLifecycleTest {
         assertEquals("", field("video").get(hook));
     }
 
+    @Test public void onlyAnEligibleRecordingCanPrepareBeforeTheFirstFrame() throws Exception {
+        field("video").set(hook, ID);
+        Bundle pending = new Bundle();
+        pending.putInt("height", 2160);
+        pending.putInt("width", 3840);
+        field("pending").set(hook, pending);
+        String waiting = "\"" + ID + ":0:2:1000\"";
+        poll().handleJavaScriptResult(waiting);
+        assertEquals(-1L, field("waitingForSurface").getLong(hook));
+        pending.putBoolean("preroll", true);
+        for (String value : new String[] {":0:0:1000", ":43:2:1000", ":0:2:2000"}) {
+            poll().handleJavaScriptResult("\"" + ID + value + "\"");
+            assertEquals(-1L, field("waitingForSurface").getLong(hook));
+        }
+        poll().handleJavaScriptResult(waiting);
+        assertTrue(field("waitingForSurface").getLong(hook) >= 0L);
+        assertFalse(field("showing").getBoolean(hook));
+        poll().handleJavaScriptResult("\"" + ID + ":0:0:1000\"");
+        assertEquals(-1L, field("waitingForSurface").getLong(hook));
+    }
+
     @Test public void aMissingSurfaceIsBoundedAndPausingDoesNotConsumeTheWait() throws Exception {
         field("video").set(hook, ID);
         Bundle pending = new Bundle();
