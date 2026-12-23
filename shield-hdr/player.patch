@@ -2110,10 +2110,10 @@ index 75304a0..00bbdfd 100644
  }
 diff --git a/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
 new file mode 100644
-index 0000000..5d05898
+index 0000000..9bd7a47
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,163 @@
 +package app.hdrtube.decoder
 +
 +import android.content.Context
@@ -2182,7 +2182,8 @@ index 0000000..5d05898
 +      }
 +
 +      internal fun selected(width: Int, height: Int, codecs: String?): Source? {
-+        if (!(width == 3840 && height == 2160 || width == 2560 && height == 1440)) return null
++        if (!(width == 3840 && height == 2160 || width == 2560 && height == 1440 ||
++            width == 1920 && height == 1080)) return null
 +        return if (isPq(videoCodec(codecs) ?: return null)) Source(width, height) else null
 +      }
 +    }
@@ -2203,7 +2204,10 @@ index 0000000..5d05898
 +      if (available) {
 +        val start = android.os.SystemClock.elapsedRealtime()
 +        val cache = runCatching {
-+          ShaderCache(File(context.applicationContext.codeCacheDir, "tegra-vp9-v1.bin"))
++          // Keep the driver's reusable pipeline data across APK refreshes.
++          // The OS can evict it under storage pressure. Native code checks
++          // the Vulkan header and device identity before using any entry.
++          ShaderCache(File(context.applicationContext.cacheDir, "tegra-vp9-v1.bin"))
 +        }.getOrNull()
 +        val previous = cache?.read()
 +        runCatching { nPrepareCached(previous) }
@@ -3634,7 +3638,7 @@ index 0000000..056e93a
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
 new file mode 100644
-index 0000000..9c59bbf
+index 0000000..c297d57
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
 @@ -0,0 +1,875 @@
@@ -4185,7 +4189,7 @@ index 0000000..9c59bbf
 +
 +  private fun fail(reason: String, reconnect: Boolean = false) {
 +    if (released || failed) return
-+    recoverLive = reconnect && live && (qualified || window?.format?.height == 1440)
++    recoverLive = reconnect && live && (qualified || window?.fastStart == true)
 +    failed = true
 +    Log.w("HDRTube", "Embedded HDR unavailable: $reason")
 +    onFailure()
@@ -4306,7 +4310,7 @@ index 0000000..9c59bbf
 +          !playing -> target
 +          window != null -> {
 +            liveRetry = missedLive
-+            window.startPosition(target, rate, window.format.height == 1440, missedLive, player.bufferedPosition)
++            window.startPosition(target, rate, window.fastStart, missedLive, player.bufferedPosition)
 +          }
 +          retry != null -> {
 +            Log.i("ShieldHDR", "Late first load by ${drift}ms, retrying ${retry - target}ms ahead")
@@ -4354,7 +4358,7 @@ index 0000000..9c59bbf
 +      }
 +    }
 +    // Re-evaluate every 90ms during startup. Stop even if the next host tick is delayed.
-+    if (playing && !qualified && !waitForClock && window?.format?.height == 1440 &&
++    if (playing && !qualified && !waitForClock && window?.fastStart == true &&
 +        player.playbackState == Player.STATE_READY && renderer.decoderName == "VP9 Tegra Vulkan" &&
 +        rate in 0.9f..1.05f && drift in 0..350) {
 +      adjusted = LiveCatchUp.speed(rate, drift)
@@ -4401,7 +4405,7 @@ index 0000000..9c59bbf
 +  private fun checkWindow(now: Long, target: Long, rate: Float, status: HdrVideoView.Status) {
 +    val start = sample
 +    val warmingLive = !qualified && window != null && renderer.decoderName == "VP9 Tegra Vulkan"
-+    val quickLive = warmingLive && window.format.height == 1440
++    val quickLive = warmingLive && window.fastStart
 +    val cleanVod = !qualified && start != null && now - start.timeMs in 265..539 &&
 +      !live && canPreroll && detail == null && rate == 1f && renderer.decoderName == "VP9 Tegra Vulkan" &&
 +      status.hdrSurface && status.lastDrawnUs != C.TIME_UNSET &&
@@ -5205,7 +5209,7 @@ index 0000000..612ba77
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/LiveWebm.kt b/app/src/main/java/app/hdrtube/yt/LiveWebm.kt
 new file mode 100644
-index 0000000..176e4ed
+index 0000000..44b630e
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/LiveWebm.kt
 @@ -0,0 +1,149 @@
@@ -5238,12 +5242,12 @@ index 0000000..176e4ed
 +    val mpd: ByteArray, val originMs: Long, val segmentMs: Long,
 +    val format: AdaptiveFormat, val phaseMs: Long, val head: Long,
 +  ) {
-+    // The 4K path can overlap the first transfer with surface allocation.
-+    // This leaves the initial keyframe and playback checks unchanged.
++    // Keep the full-resolution source. Smaller native broadcasts can
++    // afford a short decode from the preceding keyframe when joining.
++    private val tegra = TegraVp9.Source.selected(format.width, format.height, format.codecs) != null
++    val fastStart = format.height == 1440 || (format.height == 1080 && format.transfer == 16 && tegra)
 +    val canPrime = format.transfer == 16 && format.fps == 60 && segmentMs == 5000L &&
-+      ((format.width == 2560 && format.height == 1440) ||
-+        (format.width == 3840 && format.height == 2160 &&
-+          TegraVp9.Source.selected(format.width, format.height, format.codecs) != null))
++      ((format.width == 2560 && format.height == 1440) || tegra)
 +
 +    // Cobalt uses absolute broadcast time, DASH starts at the first full segment.
 +    fun position(broadcastMs: Long) = (broadcastMs - originMs).coerceAtLeast(0L)
@@ -5278,7 +5282,7 @@ index 0000000..176e4ed
 +          rate !in 0.9f..1.05f || !canPrime) return null
 +      val target = position(broadcastMs) + (ageMs * rate).toLong()
 +      if (target % segmentMs >= 4350) return null
-+      fun number(t: Long) = startPosition(t, rate, format.height == 1440, false) / segmentMs +
++      fun number(t: Long) = startPosition(t, rate, fastStart, false) / segmentMs +
 +        (originMs - phaseMs) / segmentMs
 +      val sq = number(target)
 +      // Skip guesses across a decision boundary or past the observed live edge.
@@ -5891,10 +5895,10 @@ index 0000000..0652f36
 +}
 diff --git a/app/src/test/java/app/hdrtube/LiveHdrTest.kt b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
 new file mode 100644
-index 0000000..ae6f604
+index 0000000..83d70f8
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,650 @@
 +package app.hdrtube
 +
 +import android.net.Uri
@@ -6119,6 +6123,21 @@ index 0000000..ae6f604
 +    assertNull(LiveWebm.select(listOf(hd, webm.copy(transfer = 1)), CodecPreference.AUTO))
 +    assertNull(LiveWebm.select(listOf(webm), CodecPreference.AV1_ONLY))
 +    assertNull(LiveWebm.select(listOf(webm.copy(targetDurationSec = 0)), CodecPreference.AUTO))
++  }
++
++  @Test fun native1080pPrimesTheSameKeyframeOnlyOnVerifiedPq() {
++    val hd = webm.copy(width = 1920, height = 1080)
++    assertEquals(hd, LiveWebm.select(listOf(hd), CodecPreference.AUTO))
++    val w = edge(hd, 100)
++    val t = 10200L
++    val mpd = DashManifestParser().parse(Uri.parse("https://example.org/live.mpd"), w.mpd.inputStream())
++    val index = mpd.getPeriod(0).adaptationSets.single().representations.single().index!!
++    val start = w.startPosition(t, 1f, true, false)
++    assertTrue(start in t..14999L)
++    val number = index.getSegmentNum(start * 1000, C.TIME_UNSET)
++    assertEquals(index.getSegmentUrl(number).resolveUriString(""), w.primeUri(t + w.originMs, 0, 1f, true))
++    for (other in listOf(hd.copy(transfer = 18), hd.copy(fps = 30), hd.copy(codecs = "vp9.2"),
++        hd.copy(width = 1280))) assertFalse(edge(other, 100).canPrime)
 +  }
 +
 +  @Test fun liveWebmFollowsBroadcastTimeAndAdvancesWithClock() {
@@ -7085,10 +7104,10 @@ index 0000000..7b92697
 +}
 diff --git a/app/src/test/java/app/hdrtube/TegraVp9Test.kt b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
 new file mode 100644
-index 0000000..66b65d2
+index 0000000..66cb956
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,202 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
@@ -7125,7 +7144,13 @@ index 0000000..66b65d2
 +  @Test fun onlyKnownLimitedRangePqTracksUseVulkan() {
 +    assertEquals(10, source.outputBuffers)
 +    assertEquals(8, TegraVp9.Source.selected(2560, 1440, pq)!!.outputBuffers)
-+    assertNull(TegraVp9.Source.selected(1920, 1080, pq))
++    val hd = TegraVp9.Source.selected(1920, 1080, pq)!!
++    assertEquals(8, hd.outputBuffers)
++    assertTrue(hd.matchesPicture(intArrayOf(1920, 1080, 10, 9, 16, 9, 0)))
++    assertFalse(hd.matchesPicture(intArrayOf(1920, 1080, 10, 9, 18, 9, 0)))
++    assertFalse(hd.matchesPicture(intArrayOf(1280, 720, 10, 9, 16, 9, 0)))
++    assertNull(TegraVp9.Source.selected(1920, 1080, pq.replace(".16.", ".18.")))
++    assertNull(TegraVp9.Source.selected(1280, 720, pq))
 +    assertNull(TegraVp9.Source.selected(3824, 2160, pq))
 +    for (codec in listOf(null, "vp9.2", "vp09.02.51.10", "av01.0.08M.10.0.110.09.16.09.0",
 +      pq.replace(".16.", ".18."), pq.replace(".10.", ".12."), pq.replace(".09.", ".01."),

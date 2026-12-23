@@ -84,6 +84,16 @@ public final class FrameTimingTest {
             rows[10] = rows[8] + 1;
             FrameTiming late = new FrameTiming(rows, START, STOP);
             check(!late.strictPass() && late.toString().contains(" late=1 "));
+            check(late.toString().contains("fence=0 acquired-after-fence=0 unknown=1"));
+            rows = trace(tick);
+            rows[7] = rows[4] + 5_000;
+            rows[6] = rows[7] + 1;
+            rows[9] = rows[8] + 3_000_000;
+            rows[10] = rows[9];
+            FrameTiming stages = new FrameTiming(rows, START, STOP);
+            check(!stages.strictPass());
+            check(stages.toString().contains("fence=1 acquired-after-fence=1 unknown=0"));
+            check(stages.toString().contains("worst frame=2 acquisition=-3000us fence=11000us"));
             rows = trace(tick);
             rows[8] = rows[4];
             check(!new FrameTiming(rows, START, STOP).strictPass());

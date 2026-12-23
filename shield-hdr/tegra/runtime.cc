@@ -16,6 +16,8 @@
 #include <mutex>
 #include <vector>
 #ifdef TEGRA_PLAYER
+#include <exception>
+#include <thread>
 #include "direct.h"
 #include "shaders.h"
 #include <android/log.h>
@@ -402,6 +404,36 @@ class Translator : private Programs {
         printf("%s, %dx%d, %d in flight, %s\n",props.deviceName,visibleWidth,h,slots,
                decodeOnly?"decode only":fragment?"decode + PQ fragment":"decode + BT.2020 RGB10");
     }
+#ifdef TEGRA_PLAYER
+    // Compile the longest programs first during a cold background warm-up.
+    // Each task writes a different handle. The unflagged Vulkan cache is
+    // internally synchronized. Never publish or save it before every join.
+    void coldPipelines(VkPipelineCache cache) {
+        constexpr int order[]={4,7,2,8,1,0,3,6,9,10,11};
+        std::atomic_size_t next{0};
+        std::thread workers[3];
+        std::exception_ptr errors[4];
+        auto compile=[&](int id) {
+            try {
+                for (;;) {
+                    auto job=next.fetch_add(1,std::memory_order_relaxed);
+                    if (job>=std::size(order)) break;
+                    pipeline(order[job],nullptr,cache);
+                }
+            } catch (...) {
+                errors[id]=std::current_exception();
+            }
+        };
+        try {
+            for (int i=0;i<3;++i) workers[i]=std::thread(compile,i+1);
+        } catch (const std::system_error&) {
+            // If the OS refuses a thread, finish on the available workers.
+        }
+        compile(0);
+        for (auto& t:workers) if (t.joinable()) t.join();
+        for (auto& error:errors) if (error) std::rethrow_exception(error);
+    }
+#endif
     void initPipelines(std::vector<uint8_t>* saved) {
         VkDescriptorSetLayoutBinding layoutBindings[8]{};
         for (unsigned i=0;i<7;++i)
@@ -454,13 +486,19 @@ class Translator : private Programs {
                 accepted=ci.initialDataSize;
             else cache.handle=VK_NULL_HANDLE;
         }
-        for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i],cache.handle);
-        pipeline(6,"large.spv",cache.handle);
-        pipeline(7,"strips.spv",cache.handle);
-        pipeline(8,"narrow.spv",cache.handle);
-        pipeline(9,"direct4.spv",cache.handle);
-        pipeline(10,"direct8.spv",cache.handle);
-        pipeline(11,"direct16.spv",cache.handle);
+#ifdef TEGRA_PLAYER
+        if (external && saved && !accepted) coldPipelines(cache.handle);
+        else
+#endif
+        {
+            for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i],cache.handle);
+            pipeline(6,"large.spv",cache.handle);
+            pipeline(7,"strips.spv",cache.handle);
+            pipeline(8,"narrow.spv",cache.handle);
+            pipeline(9,"direct4.spv",cache.handle);
+            pipeline(10,"direct8.spv",cache.handle);
+            pipeline(11,"direct16.spv",cache.handle);
+        }
         if (saved) {
             size_t bytes=0;
             saved->clear();
@@ -959,6 +997,19 @@ public:
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount=1;
         si.pCommandBuffers=&f.cmd;
+#ifdef TEGRA_PLAYER
+        if (external && h==2160) {
+            // Keep the three CPU recording slots, but leave at most two
+            // reconstructions ahead of a time-sensitive PQ draw. Finish
+            // outside the lock so display submission can pass us here.
+            static_assert(slots==3);
+            auto before=Clock::now();
+            finish(ring[(serial+1)%slots]);
+            auto blocked=Clock::now()-before;
+            f.wait+=std::chrono::duration<double,std::milli>(blocked).count();
+            start+=blocked;
+        }
+#endif
         {
             std::lock_guard<std::mutex> lock(submitLock);
             VK(vkQueueSubmit(queue,1,&si,f.fence));

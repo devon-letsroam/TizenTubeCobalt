@@ -62,5 +62,6 @@ A normal PASS requires a 3840×2160 track reporting 59–60 fps, an active 2160p
 - **Window** counts every arrival from first observed qualification to close. Startup is reported separately. The received, ready and scheduled rates use the first and last sample of each series.
 - **Readiness** uses the later of acquisition and the last valid component fence signal. If kernel timestamps are unavailable it uses poll return as a conservative bound. A buffer without a fence is ready upon acquisition.
 - **Margin** is requested timestamp minus readiness in microseconds. Negative values are late. The two interval summaries distinguish requested cadence from completion jitter.
+- **Late** splits misses into pictures with a kernel fence that signalled late, pictures acquired late despite an on-time fence, and pictures without a usable fence timestamp. The report shows the worst frame number and the separate acquisition and fence margins. All three kinds of misses still fail strict mode.
 
 This test cannot verify browser navigation, audio sync, TV refreshes, HDMI HDR signaling, pixel correctness or highlight tone mapping. Verify those separately with real playback.

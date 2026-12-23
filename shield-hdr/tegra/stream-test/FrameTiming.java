@@ -12,6 +12,10 @@ final class FrameTiming {
     private final long[] margins, cadence, intervals;
     private int future, late, overFrame, backwards, stampGaps, readyGaps, kernel, polled;
 
+    private int lateFence, lateAcquisition, worstFrame;
+    private long worstMargin = Long.MAX_VALUE, acquisitionLead, fenceLead;
+    private boolean hasFence;
+
     // Include the whole qualified window, including stalls and deliberate pause/seek gaps.
     FrameTiming(long[] rows, long start, long stop) {
         int i = 0, end = rows.length;
@@ -37,7 +41,22 @@ final class FrameTiming {
             if (acquired < stamp) future++;
             long margin = stamp - ready;
             margins[j] = margin;
-            if (margin < 0) late++;
+            if (margin < 0) {
+                late++;
+                // Acquisition and the producer fence are independent. The
+                // collector can wake late on an already complete picture.
+                if (signal > 0) {
+                    if (signal > stamp) lateFence++;
+                    else lateAcquisition++;
+                }
+            }
+            if (margin < worstMargin) {
+                worstMargin = margin;
+                worstFrame = j + 1;
+                acquisitionLead = stamp - acquired;
+                hasFence = signal > 0;
+                if (hasFence) fenceLead = stamp - signal;
+            }
             if (margin < -16_684_000L) overFrame++;
             if (j == 0) firstReady = ready;
             else {
@@ -76,11 +95,14 @@ final class FrameTiming {
                 + "After qualification received=%.2f fps ready=%.2f fps scheduled=%.2f fps%n"
                 + "Timing %d future=%d late=%d late>16.684ms=%d margin min/p01/p50 us %d %d %d%n"
                 + "Readiness kernel=%d poll=%d no-fence=%d%n"
+                + "Late fence=%d acquired-after-fence=%d unknown=%d, worst frame=%d acquisition=%dus fence=%s%n"
                 + "Android timestamp interval p50/p95/p99 us %d %d %d >25ms=%d non-increasing=%d%n"
                 + "Ready interval p50/p95/p99/max us %d %d %d %d >25ms=%d",
                 spanMs, count, windowFps, firstUs, tailUs, acquiredFps, readyFps, scheduledFps,
                 count, future, late, overFrame, us(margins, 0), us(margins, 1), us(margins, 50),
                 kernel, polled, count - kernel - polled,
+                lateFence, lateAcquisition, late - lateFence - lateAcquisition, worstFrame,
+                Math.floorDiv(acquisitionLead, 1000L), hasFence ? Math.floorDiv(fenceLead, 1000L) + "us" : "n/a",
                 us(cadence, 50), us(cadence, 95), us(cadence, 99), stampGaps, backwards,
                 us(intervals, 50), us(intervals, 95), us(intervals, 99), us(intervals, 100), readyGaps);
     }
