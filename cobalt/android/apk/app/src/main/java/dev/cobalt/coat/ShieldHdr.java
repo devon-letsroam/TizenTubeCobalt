@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.IntSupplier;
 
 /** Optional local video layer. Cobalt retains its timeline, remote, audio, captions and UI. */
 public final class ShieldHdr {
@@ -30,6 +31,30 @@ public final class ShieldHdr {
     private final CobaltActivity host;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final SharedPreferences range;
+    // 0 means stock playback, 1 is a native PQ codec waiting for a picture,
+    // 2 means it submitted a picture. The optional class is absent by default.
+    private final IntSupplier directState;
+
+    private static IntSupplier directPlayback() {
+        try {
+            return (IntSupplier) Class.forName("dev.cobalt.media.ShieldDirect")
+                    .getField("PICTURE_STATE").get(null);
+        } catch (ReflectiveOperationException | ClassCastException | SecurityException | LinkageError absent) {
+            return () -> 0;
+        }
+    }
+
+    // Only one decoder may own HDR on top of Cobalt's clock. Closing must
+    // also invalidate a pending reply from a previously requested follower.
+    private boolean useDirect(int state) {
+        if (state == 0) return false;
+        if (!video.isEmpty() || !session.isEmpty() || layer != null) {
+            clear();
+            video = "";
+        }
+        return true;
+    }
+
     private boolean preferHdr;
     private volatile String qualityMenu;
     private boolean active;
@@ -71,10 +96,13 @@ public final class ShieldHdr {
         @Override public void run() {
             if (!active) return;
             WebContents page = host.getActiveWebContents();
+            final int direct = directState.getAsInt();
+            useDirect(direct);
             final int seq = epoch;
             if (page != null) {
                 String state = STATE + "(" + preferHdr + "," + hasHdrPicture()
-                        + "," + (qualityMenu != null) + ",'" + loginVideo + "')";
+                        + "," + (qualityMenu != null) + ",'" + loginVideo + "','" + video
+                        + "'," + direct + ",'" + label + "')";
                 page.evaluateJavaScript(state, value -> {
                     if (!active || value == null || page != host.getActiveWebContents()) return;
                     if ("\"install\"".equals(value)) {
@@ -87,7 +115,9 @@ public final class ShieldHdr {
                     }
                     if ("\"HDR\"".equals(value) || "\"SDR\"".equals(value)) {
                         chooseRange("\"HDR\"".equals(value));
-                    } else if (seq == epoch) update(value);
+                    } else if (seq == epoch && direct == 0 && !useDirect(directState.getAsInt())) {
+                        update(value);
+                    }
                 });
             }
             long now = SystemClock.uptimeMillis();
@@ -97,7 +127,12 @@ public final class ShieldHdr {
         }
     };
     public ShieldHdr(CobaltActivity host) {
+        this(host, directPlayback());
+    }
+
+    ShieldHdr(CobaltActivity host, IntSupplier directState) {
         this.host = host;
+        this.directState = directState;
         range = host.getSharedPreferences("shield-video", 0);
         preferHdr = range.getBoolean("prefer-hdr", true);
         WORKER.execute(() -> {
@@ -114,7 +149,7 @@ public final class ShieldHdr {
     private boolean hasHdrPicture() { return showing && !label.isEmpty(); }
     private void chooseRange(boolean hdr) {
         // Selecting HDR again after an earlier fallback retries this video.
-        if (hdr == preferHdr && (!hdr || hasHdrPicture() || pending != null || opened)) return;
+        if (hdr == preferHdr && (!hdr || hasHdrPicture() || pending != null || opened || directState.getAsInt() != 0)) return;
         preferHdr = hdr;
         range.edit().putBoolean("prefer-hdr", hdr).apply();
         clear();
@@ -183,17 +218,20 @@ public final class ShieldHdr {
         return false;
     }
 
+    private static final java.util.regex.Pattern QUALITY_LABEL = java.util.regex.Pattern.compile("[a-zA-Z0-9 .-]{0,48}");
     private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[012]:[0-9]{1,5}\"");
     private static final String STATE =
-        "((prefer,hdr,install,loginVideo)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
+        "((prefer,hdr,install,loginVideo,owner,direct,source)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
         "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
         "const valid=id&&v&&!v.ended&&!p?.classList.contains('ad-showing');"+
-        "const blocked=!!(prefer&&valid&&!hdr&&loginVideo===id);"+
-        "let action='';try{action=window.__shieldRange?.sync(prefer,valid&&v.readyState>=2?hdr:null,blocked)||''}catch(_){}"+
+        "const current=valid&&v.readyState>=2;"+
+        "const picture=!current||direct===1?null:direct===2||!!(hdr&&owner===id);"+
+        "const blocked=!!(prefer&&valid&&!direct&&!picture&&loginVideo===id);"+
+        "let action='';try{action=window.__shieldRange?.sync(prefer,picture,blocked,!!direct,picture&&!direct?source:'')||''}catch(_){}"+
         "if(action==='HDR'||action==='SDR')return action;"+
         "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
         "window.__shieldRangeTried=true;return 'install'}"+
-        "if(!prefer||!valid)return '';"+
+        "if(direct||!prefer||!valid)return '';"+
         "const pos=Math.max(0,Math.round(v.currentTime*1000));"+
         "const loading=pos===0&&v.readyState<2&&(!v.paused||(v.autoplay&&v.readyState===0));"+
         "return [id,pos,loading?2:+(!v.paused&&v.readyState>=2),"+
@@ -288,7 +326,7 @@ public final class ShieldHdr {
             }
             final Bundle result = reply;
             if (!method.equals("close")) ui.post(() -> {
-                if (seq != epoch || !active) return;
+                if (seq != epoch || !active || useDirect(directState.getAsInt())) return;
                 if (result == null) { clear(); return; }
                 if (result.getBoolean("failed")) {
                     clear();
@@ -318,6 +356,8 @@ public final class ShieldHdr {
                 } else if (method.equals("sync")) {
                     String next = result.getString("label", "");
                     if (!next.equals(label)) {
+                        // Validate the new label before sending it back into JavaScript.
+                        if (!QUALITY_LABEL.matcher(next).matches()) { clear(); return; }
                         if (!next.isEmpty() && !showing && !swap(true)) { recoverSurface(); return; }
                         if (next.isEmpty() && showing) { recoverSurface(); return; }
                         if (!showing || label.isEmpty())
@@ -422,7 +462,7 @@ public final class ShieldHdr {
     // original text, node order and focus targets intact when YouTube recycles rows.
     private void quality() {
         WebContents page = host.getActiveWebContents();
-        if (page == null || !label.matches("[0-9a-zA-Z .-]*")) return;
+        if (page == null) return;
         page.evaluateJavaScript("(()=>{const a='"+label+"',attr='data-shield-hdr';"+
             "let style=document.getElementById('shield-hdr-style');"+
             "const old=document.querySelector('[data-shield-hdr]');"+

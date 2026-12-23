@@ -264,3 +264,31 @@ test('sign-in status and actual playback refresh on the same cached quality menu
   h.sync(false,false,true);h.send(cached);
   assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'When available');
 });
+
+test('source size is bound to the active picture and never follows a stale Quality command',()=>{
+  const h=host(),cmd=menu();
+  for(const [playing,source,detail] of [
+    [true,'2160p60 HDR10 test','Playing now · 2160p60'],
+    [false,'2160p60 HDR10 test','When available'],
+    [true,'1440p60 HDR10','Playing now · 1440p60'],
+    [true,'1080p HDR10','Playing now · 1080p'],
+    [true,'2160p600 HDR','Playing now'],
+    [null,'1440p60 HDR10','When available']]){
+    h.sync(true,playing,false,false,source);h.send(cmd);
+    assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,detail);
+    assert.equal(h.focus,3);
+  }
+});
+test('native codec shows its startup and deferred SDR preference in the same picker',()=>{
+  const h=host(),cmd=menu();
+  h.sync(true,null,false,true);h.send(cmd);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Starting HDR');
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Applies to the next video');
+  h.key('Up');h.key('Up');h.key('OK');
+  assert.equal(h.sync(true,true,false,true),'SDR');
+  h.sync(false,true,false,true);h.send(cmd);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  h.sync(false,false,false,false);h.send(cmd);
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+});

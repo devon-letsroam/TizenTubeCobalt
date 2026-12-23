@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build the newest official ARM release with local hooks in a fresh review folder. Never install."""
+import argparse
 import hashlib
 import json
 import os
@@ -98,6 +99,10 @@ def hook():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direct-vp9", action="store_true",
+                        help="opt in to the pinned native clear VP9/PQ adapter for Shield")
+    args = parser.parse_args()
     stage = Path(tempfile.mkdtemp(dir=ROOT, prefix="review-"))
     print("Staging in", stage, flush=True)
     os.chdir(stage)
@@ -114,6 +119,10 @@ def main():
     version = manifest(tag)
     hook()
     require(not Path("src/assets/shield-range.js").exists(), "existing range menu asset")
+    if args.direct_vp9:
+        require(tag == "v2.0.3", "direct codec ABI needs review")
+        shutil.copytree(ROOT/"direct", "direct", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        subprocess.run(["python3", "direct/inject.py", "src"], check=True)
     subprocess.run(["./bridge.sh"], check=True)
     apk = "TizenTube-HDR.apk"
     subprocess.run(["zipalign", "-c", "-P", "16", "4", apk], check=True)
@@ -125,6 +134,9 @@ def main():
         require(z.read("assets/shield-range.js") == Path("qualityTabs.js").read_bytes(), "missing quality menu")
         require(z.read("classes4.dex") == Path("compiled/classes.dex").read_bytes()
                 and b"Ldev/cobalt/coat/ShieldHdr;" in z.read("classes2.dex"), "missing bridge")
+        if args.direct_vp9:
+            adapter = b"Ldev/cobalt/media/ShieldDirect;"
+            require(all(adapter in z.read(name) for name in ("classes2.dex", "classes4.dex")), "missing direct adapter")
     print("Verified for review", tag, stage/apk, sha(apk))
 
 

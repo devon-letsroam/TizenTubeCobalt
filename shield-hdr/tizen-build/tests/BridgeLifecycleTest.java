@@ -31,8 +31,9 @@ public class BridgeLifecycleTest {
     private static final String ID = "abcdefghijk";
     private static class Page implements WebContents {
         JavaScriptCallback callback;
+        String last;
         @Override public void evaluateJavaScript(String script, JavaScriptCallback next) {
-            if (next != null) callback = next;
+            if (next != null) { callback = next; last = script; }
         }
     }
     public static class Host extends CobaltActivity {
@@ -78,6 +79,47 @@ public class BridgeLifecycleTest {
         assertFalse(field("preferHdr").getBoolean(next));
         poll().handleJavaScriptResult("\"HDR\"");
         assertTrue(field("preferHdr").getBoolean(hook));
+    }
+
+    @Test public void directPlaybackRetiresAProbingFollowerAndWaitsForTheFirstPicture() throws Exception {
+        hook.pause();
+        java.util.concurrent.atomic.AtomicInteger state = new java.util.concurrent.atomic.AtomicInteger();
+        hook = new ShieldHdr(host, state::get);
+        hook.resume();
+        field("video").set(hook, ID);
+        field("pending").set(hook, new Bundle());
+        JavaScriptCallback old = poll();
+        state.set(1);
+        old.handleJavaScriptResult("\"" + ID + ":50:1:1000\"");
+        assertEquals("", field("video").get(hook));
+        assertNull(field("pending").get(hook));
+        poll();
+        assertTrue(host.page.last.endsWith(",'','',1,'')"));
+        state.set(2);
+        JavaScriptCallback current = poll();
+        assertTrue(host.page.last.endsWith(",'','',2,'')"));
+        current.handleJavaScriptResult("\"SDR\"");
+        assertFalse(field("preferHdr").getBoolean(hook));
+        assertEquals(2, state.get());
+        state.set(0);
+        poll();
+        assertTrue(host.page.last.endsWith(",'','',0,'')"));
+    }
+
+    @Test public void aDirectPollCannotOpenAFollowerAfterTheCodecStops() throws Exception {
+        hook.pause();
+        java.util.concurrent.atomic.AtomicInteger state = new java.util.concurrent.atomic.AtomicInteger(2);
+        hook = new ShieldHdr(host, state::get);
+        hook.resume();
+        JavaScriptCallback old = poll();
+        state.set(0);
+        field("video").set(hook, ID);
+        Bundle held = new Bundle();
+        field("pending").set(hook, held);
+        old.handleJavaScriptResult("");
+        assertSame(held, field("pending").get(hook));
+        poll().handleJavaScriptResult("");
+        assertNull(field("pending").get(hook));
     }
 
     @Test public void remoteKeysAlwaysContinueToCobalt() {
