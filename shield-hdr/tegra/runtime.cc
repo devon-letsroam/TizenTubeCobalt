@@ -4,6 +4,9 @@
 // are shared across slots and ordered exclusively by the compute queue.
 #include "runtime.h"
 #include "translation.h"
+extern "C" {
+#include <libavcodec/avcodec.h>
+}
 #include "wide.h"
 #include "strips.h"
 #include "narrow.h"
@@ -161,14 +164,15 @@ Programs idle;
 
 class Translator : private Programs {
     WaveFilters waves;
-    NarrowFilters narrow;
+    NarrowFilters narrow[2];
     bool compiled=false;
     VkCommandPool pool{};
     VkDescriptorPool descriptors{};
     // VP9 reconstructs full 8x8 luma blocks, including the padded right
     // edge. Reference sampling and presentation stop at the visible width.
     int w,h,visibleWidth,cols,rows,capacity;
-    // Inter dispatches reserve p1/p2 for the normalized-coordinate scale.
+    // Inter uses p1/p2 and the loop filters use p2/p3. Keep all three
+    // filter pipelines reusable when the next stream has a different size.
     static int inverseBits(int size) {
         float scale=1.0f/size;
         int bits;
@@ -405,10 +409,12 @@ class Translator : private Programs {
                decodeOnly?"decode only":fragment?"decode + PQ fragment":"decode + BT.2020 RGB10");
     }
 #ifdef TEGRA_PLAYER
-    // Compile the longest programs first during a cold background warm-up.
+    // Compile the longest programs first. An accepted cache can still
+    // lack individual programs after an update. Use the same bounded
+    // pool on first open, cached warm-up and a completely cold launch.
     // Each task writes a different handle. The unflagged Vulkan cache is
     // internally synchronized. Never publish or save it before every join.
-    void coldPipelines(VkPipelineCache cache) {
+    void preparePipelines(VkPipelineCache cache) {
         constexpr int order[]={4,7,2,8,1,0,3,6,9,10,11};
         std::atomic_size_t next{0};
         std::thread workers[3];
@@ -487,7 +493,7 @@ class Translator : private Programs {
             else cache.handle=VK_NULL_HANDLE;
         }
 #ifdef TEGRA_PLAYER
-        if (external && saved && !accepted) coldPipelines(cache.handle);
+        if (external) preparePipelines(cache.handle);
         else
 #endif
         {
@@ -705,7 +711,19 @@ class Translator : private Programs {
     }
     int maskOffset() const { return offset(tiles); }
     int jobOffset(int column) const { return maskOffset()+(cols+column)*rows*48; }
-    int encode(Frame& f, const void *filter, int level, int sharpness) {
+    // Reuse FFmpeg's slice workers after all tile jobs have joined. Each
+    // component owns a separate mask cache line, bin set and job span.
+    // Vulkan command recording stays entirely on the caller.
+    template<class Job> static int pair(AVCodecContext *decoder, Job& action) {
+        auto call=[](AVCodecContext*,void *args,int plane,int) -> int {
+            try { (*static_cast<Job *>(args))(plane); return 0; }
+            catch (...) { return -1; }
+        };
+        int status[2]={-1,-1};
+        if (decoder->execute2(decoder,call,&action,status,2)<0) return -1;
+        return status[0] | status[1];
+    }
+    int encode(Frame& f, AVCodecContext *decoder, int level, int sharpness) {
         int batches=3, spill=0;
         dirty.clear();
         range(f.input,0,tableWords);
@@ -812,20 +830,38 @@ class Translator : private Programs {
                 largeJobs+=c.jobs;
                 if (needBarrier) { barrier(f.cmd); needBarrier=false; }
                 range(f.input,c.jobOffset,c.jobOffset+2*c.jobs);
-                dispatch(f.cmd,{w,h,c.jobOffset,c.jobs,sharpness,0,0,1},(c.jobs+7)/8);
+                dispatch(f.cmd,{w,h,c.jobOffset,c.jobs,sharpness,0,invW,invH},(c.jobs+7)/8);
             }
-            if(NarrowFilters::wordsPerSb*cols*rows>capacity-cursor) return -1;
-            int small=largeJobs>cols*rows*8?0:narrow.run(f.input.words+mask,w,h,f.input.words+cursor);
+            const int blocks=cols*rows;
+            if (!WaveFilters::supports(cols,rows) ||
+                (NarrowFilters::wordsPerSb+WaveFilters::wordsPerSb)*blocks>capacity-cursor) return -1;
+            bool split=largeJobs<=blocks*8 && NarrowFilters::supports(w,h);
+            uint32_t *m=f.input.words+mask;
+            uint32_t *jobs=f.input.words+cursor;
+            auto process=[&](int ss) {
+                if (ss) {
+                    if (split) narrow[1].prepare<1>(m,w,h,jobs+blocks*64);
+                    waves.plane<1>(m+32,cols,rows);
+                } else {
+                    if (split) narrow[0].prepare<0>(m,w,h,jobs);
+                    waves.plane<0>(m+16,cols,rows);
+                }
+            };
+            if (blocks>=512) {
+                if (pair(decoder,process)<0) return -1;
+            } else {
+                process(0);
+                process(1);
+            }
+            int small=split?NarrowFilters::finish(narrow,jobs,blocks):0;
             if(small){
                 if(needBarrier)barrier(f.cmd);
                 vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[8]);
-                dispatch(f.cmd,{w,h,cursor,small,sharpness,mask},(small+7)/8);
+                dispatch(f.cmd,{w,h,cursor,small,sharpness,mask,invW,invH},(small+7)/8);
                 cursor+=small;
             }
             stamp(f,3);
-            if(WaveFilters::wordsPerSb*cols*rows>capacity-cursor) return -1;
-            int passes=waves.schedule(f.input.words+mask,cols,rows,f.input.words+cursor);
-            if (passes<0) return -1;
+            int passes=waves.finish(f.input.words+cursor);
             if (trace) printf("waves %d active %d\n",passes,waves.offsets[passes]);
             if (passes) vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[7]);
             for(int d=0;d<passes;++d) {
@@ -833,7 +869,7 @@ class Translator : private Programs {
                 if (!jobs) continue;
                 barrier(f.cmd);
                 // Eight strips of eight invocations per workgroup.
-                dispatch(f.cmd,{w,h,mask,jobs,sharpness,cursor+start,0},(jobs+7)/8);
+                dispatch(f.cmd,{w,h,mask,jobs,sharpness,cursor+start,invW,invH},(jobs+7)/8);
             }
             cursor+=waves.offsets[passes];
         } else stamp(f,3);
@@ -964,7 +1000,7 @@ public:
         VK(draw.record(f.cmd,f.descriptors,rgb.view));
     }
 #endif
-    int submit(const void *filter,int level,int sharpness) {
+    int submit(AVCodecContext *decoder,int level,int sharpness) {
         Frame& f=current();
         f.parse=ms(f.start);
         auto start=Clock::now();
@@ -980,7 +1016,7 @@ public:
             stamp(f,2);
             stamp(f,3);
             stamp(f,4);
-        } else if (encode(f,filter,level,sharpness)<0) return -1;
+        } else if (encode(f,decoder,level,sharpness)<0) return -1;
 #ifdef TEGRA_BENCH
         if (fragment && !f.hidden) drawOffscreen(f);
         else
@@ -1271,8 +1307,8 @@ int tr_finish_tile(TrTile *tile) {
         return s.jobs<0?-1:0;
     } catch (...) { return -1; }
 }
-int tr_submit(void *p,const void *filters,int level,int sharpness) {
-    try { return gpu(p).submit(filters,level,sharpness); } catch (...) { return -1; }
+int tr_submit(void *p,AVCodecContext *decoder,int level,int sharpness) {
+    try { return gpu(p).submit(decoder,level,sharpness); } catch (...) { return -1; }
 }
 int tr_show_existing(void *p,int ref) {
     try { return p?gpu(p).show(ref):-1; } catch (...) { return -1; }

@@ -9,7 +9,7 @@
 // the corresponding two half-strips from the left and right. It can be
 // filtered independently if both central edges are 4- or 8-tap and no inner
 // or long outer reaches into this footprint.
-struct NarrowFilters {
+struct alignas(64) NarrowFilters {
     static constexpr int wordsPerSb=96;
     uint32_t* out=nullptr;
     std::vector<uint32_t> seams;
@@ -34,7 +34,9 @@ struct NarrowFilters {
         };
         // A rolling pair of selected rows suffices. Once the current
         // row has been selected, retire the preceding row's masks.
-        uint8_t selected[2][64]{};
+        // The zero sentinel supplies the missing right neighbor.
+        uint8_t selected[2][65]{};
+        uint32_t *cursor=out;
         for(int y=8;y<=height;y+=8) {
             int cy=(y&(side-1))*step/8;
             int py=(cy+8-step)&7,ny=(cy+step)&7;
@@ -42,6 +44,16 @@ struct NarrowFilters {
             unsigned leftH=0,leftV=0,left4=0;
             auto *centers=selected[(y>>3)&1],*prev=selected[((y>>3)&1)^1];
             auto *retire=base+((y-8)/side)*stride;
+            // Once this cell has been selected, later columns only
+            // need its saved left-edge flags. Retire while it is hot.
+            auto retireCell=[&](int bx,unsigned b) {
+                unsigned a=prev[bx];
+                unsigned d=(a>>step)|((prev[bx+1]&1u)<<(8-step));
+                if(!(a|b|d))return;
+                auto *p=retire+48*bx+off+py;
+                cut(*p,a,b);
+                cut(p[8],a,d);
+            };
             if (y<height) for(int bx=0;bx<cols;bx++) {
                 auto *sb=row+48*bx;
                 auto *top=retire+48*bx;
@@ -60,12 +72,15 @@ struct NarrowFilters {
                 unsigned h4=(*hc>>16)&valid;
                 unsigned before=(h4<<step)|left4;
                 left4=h4>>(8-step);
+                retireCell(bx,mask);
                 if(!mask)continue;
                 unsigned v4=(vu>>16)&valid,v4b=(vd>>16)&valid;
                 unsigned code=((unsigned(y)>>3)<<9)|(ss<<18)|(bx<<(3-ss));
+                // Gather one tap bit from each byte. Multiplication
+                // places bits 0,8,16,24 in positions 28,29,30,31.
+                unsigned flags=v4|(v4b<<8)|((before&valid)<<16)|(h4<<24);
                 auto edge=[&](int c) {
-                    unsigned bits=((v4>>c)&1u)|(((v4b>>c)&1u)<<1)|
-                                 (((before>>c)&1u)<<2)|(((h4>>c)&1u)<<3);
+                    unsigned bits=(((flags>>c)&0x01010101u)*0x10204080u)>>28;
                     return code|(c>>ss)|(bits<<20);
                 };
                 if(mask&1u) {
@@ -77,26 +92,39 @@ struct NarrowFilters {
                 while(mask) {
                     int c=__builtin_ctz(mask);mask&=mask-1;
                     unsigned xy=edge(c);
-                    *out++=xy;
-                    if(ss)*out++=xy|(1u<<19);
+                    *cursor++=xy;
+                    if(ss)*cursor++=xy|(1u<<19);
                 }
-            } else std::memset(centers,0,64);
-            for(int bx=0;bx<cols;bx++) {
-                unsigned a=prev[bx],b=centers[bx];
-                unsigned d=(a>>step)|((bx+1<cols?prev[bx+1]&1u:0u)<<(8-step));
-                if(!(a|b|d))continue;
-                auto *p=retire+48*bx+off+py;
-                cut(*p,a,b);
-                cut(p[8],a,d);
+            } else for(int bx=0;bx<cols;bx++) {
+                retireCell(bx,0);
             }
         }
+        out=cursor;
     }
-    int run(uint32_t *base,int w,int h,uint32_t *jobs) {
-        if((w&63)||(h&15)||((w+63)/64)*((h+63)/64)>2048)return 0;
+    static bool supports(int w,int h) {
+        return !(w&63) && !(h&15) && ((w+63)/64)*((h+63)/64)<=2048;
+    }
+
+    template<int ss>
+    void prepare(uint32_t *base,int w,int h,uint32_t* jobs) {
         out=jobs;
         seams.clear();
-        pack<0>(base,w,h);pack<1>(base,w,h);
-        if(!seams.empty())std::memcpy(out,seams.data(),seams.size()*sizeof(uint32_t));
-        return int(out-jobs+seams.size());
+        pack<ss>(base,w,h);
+    }
+
+    static int finish(NarrowFilters (&parts)[2], uint32_t *jobs,int blocks) {
+        // Y can emit 64 jobs per superblock. UV can emit 16 per plane.
+        // Compact only the smaller UV span and keep all seam jobs last.
+        uint32_t *pos=parts[0].out;
+        uint32_t *source=jobs+blocks*64;
+        auto count=parts[1].out-source;
+        if(count) std::memmove(pos,source,count*sizeof(uint32_t));
+        pos+=count;
+        for(auto& part:parts) {
+            if(part.seams.empty()) continue;
+            std::memcpy(pos,part.seams.data(),part.seams.size()*sizeof(uint32_t));
+            pos+=part.seams.size();
+        }
+        return int(pos-jobs);
     }
 };

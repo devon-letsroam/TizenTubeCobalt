@@ -101,7 +101,9 @@ int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
 
 layout(binding = 5) uniform sampler2D normalizedFrame;
 ivec4 quad(ivec2 origin, ivec2 stepXY, int i, bool odd) {
-    vec2 center = vec2(origin + (2*i+1)*stepXY) / vec2(width,height*3/2);
+    // Reciprocal extents belong to the current decoded image. Its
+    // padded width can differ from the visible width at preview sizes.
+    vec2 center=vec2(origin+(2*i+1)*stepXY)*intBitsToFloat(ivec2(p2,p3));
     vec4 block = textureGather(normalizedFrame,center);
     vec4 scan = stepXY.x == 1 ? block.wzxy : block.wxzy;
     ivec4 p = ivec4(scan*65535.0 + 0.5);
@@ -444,6 +446,9 @@ void main() {
     ivec2 origin=ivec2(col,row)*side;
     ivec2 sb=origin+ivec2((cmd&131072u)!=0u ? size.x:0,ss!=0?height:0);
     ivec2 dims=min(ivec2(side),size-origin);
-    line(sbBase,ss,sb,dims,lane,rows,rows?row==0:col==0,cmd>>18);
+    // Commands are binned by direction. Keep sample strides and the
+    // gather shuffle constant across a whole strip.
+    if (rows) line(sbBase,ss,sb,dims,lane,true,row==0,cmd>>18);
+    else line(sbBase,ss,sb,dims,lane,false,col==0,cmd>>18);
 }
 #endif

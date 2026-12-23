@@ -94,7 +94,7 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
     // main tile decode loop''')
     return replace(text, '    } while (s->pass++ == 1);', '''    } while (s->pass++ == 1);
 
-    ret = tr_submit(avctx->opaque, s->lflvl, s->s.h.filter.level, s->s.h.filter.sharpness);
+    ret = tr_submit(avctx->opaque, avctx, s->s.h.filter.level, s->s.h.filter.sharpness);
     if (ret < 0)
         goto fail;''')
 

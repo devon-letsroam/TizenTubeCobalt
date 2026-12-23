@@ -455,6 +455,121 @@ static int tr_intra(TrTile *t, int x, int y, int w, int h, int tx, int mode,
     return 0;
 }
 
+
+// Eight 8-point inverse cosine transforms. The two rounded rotations
+// use the same Q14 constants and rounding points as FFmpeg idct8_1d.
+static av_always_inline void tr_dct8_1d(int16x8_t *restrict out,
+                                       const int16x8_t *restrict in, int k)
+{
+    int16x8_t a, b, c, d, e, f, g, h;
+    if (k == 4) {
+        a = b = vqrdmulhq_n_s16(in[0], 2 * 11585);
+        c = vqrdmulhq_n_s16(in[2], 2 * 6270);
+        d = vqrdmulhq_n_s16(in[2], 2 * 15137);
+        e = vqrdmulhq_n_s16(in[1], 2 * 3196);
+        f = vqrdmulhq_n_s16(in[3], -2 * 9102);
+        g = vqrdmulhq_n_s16(in[3], 2 * 13623);
+        h = vqrdmulhq_n_s16(in[1], 2 * 16069);
+    } else {
+        a = vqrdmulhq_n_s16(in[0] + in[4], 2 * 11585);
+        b = vqrdmulhq_n_s16(in[0] - in[4], 2 * 11585);
+        c = tr_rotate(in[2], 6270, in[6], -15137);
+        d = tr_rotate(in[2], 15137, in[6], 6270);
+        e = tr_rotate(in[1], 3196, in[7], -16069);
+        f = tr_rotate(in[5], 13623, in[3], -9102);
+        g = tr_rotate(in[5], 9102, in[3], 13623);
+        h = tr_rotate(in[1], 16069, in[7], 3196);
+    }
+    int16x8_t p = vqrdmulhq_n_s16((h-g) - (e-f), 2 * 11585);
+    int16x8_t q = vqrdmulhq_n_s16((h-g) + (e-f), 2 * 11585);
+    out[0] = (a+d) + (h+g);
+    out[1] = (b+c) + q;
+    out[2] = (b-c) + p;
+    out[3] = (a-d) + (e+f);
+    out[4] = (a-d) - (e+f);
+    out[5] = (b-c) - p;
+    out[6] = (b+c) - q;
+    out[7] = (a+d) - (h+g);
+}
+
+// Each final 1-D weight has magnitude below one. Rounding can add one
+// unit to the even branch and at most 4*0.5*11585/16384+0.5 to the odd.
+// Two passes therefore add less than 8*3+3=27. Limiting the input L1
+// norm to 4000 keeps every rounded output in [-126,126] after /32, and
+// even the largest unscaled intermediate sum fits signed 16 bits.
+static av_always_inline int tr_ac8(int8_t *restrict dst, int side,
+                                   const int32_t *restrict coeff, int k)
+{
+    int16x8_t in[8], tmp[8];
+    uint32x4_t total = vdupq_n_u32(0);
+    for (int y = 0; y < k; y++) {
+        const int32_t *row = coeff + y*8;
+        int16x4_t lo = vqmovn_s32(vld1q_s32(row));
+        in[y] = k == 4 ? vcombine_s16(lo, vdup_n_s16(0)) :
+                         vqmovn_high_s32(lo, vld1q_s32(row + 4));
+        total = vpadalq_u16(total, vreinterpretq_u16_s16(vabsq_s16(in[y])));
+    }
+    if (vaddvq_u32(total) > 4000) return 0;
+    tr_dct8_1d(tmp, in, k);
+    tr_transpose(in, tmp, k);
+    tr_dct8_1d(tmp, in, k);
+    for (int y = 0; y < 8; y++)
+        vst1_s8(dst + y*side, vrshrn_n_s16(tmp[y], 5));
+    return 1;
+}
+
+static av_noinline int tr_byte8(int8_t *restrict dst, int side,
+                                const int32_t *restrict coeff, int eob)
+{
+    if (eob <= 1) {
+        int dc = eob ? tr_dc(*coeff, 5) : 0;
+        if ((unsigned)(dc + 128) >= 256) return 0;
+        for (int y = 0; y < 8; y++)
+            vst1_s8(dst + y*side, vdup_n_s8(dc));
+        return 1;
+    }
+    // The first 12 entries of the default VP9 8x8 scan fit in 4x4.
+    if (eob <= 12) return tr_ac8(dst, side, coeff, 4);
+    return tr_ac8(dst, side, coeff, 8);
+}
+
+// A motion job covers one 8x8 transform or a 2x2 group. Delay coefficient
+// clears until the whole job fits the signed-byte payload. Otherwise the
+// original wide transform can retry at the same address.
+static av_noinline int tr_inter8(TrTile *t, const uint8_t *ends,
+                                 int32_t *base, int cols, int side)
+{
+    if (side == 8 ? !ends[0] : !(ends[0] | ends[4] | ends[4*cols] | ends[4*cols + 4]))
+        return 0;
+    unsigned start = FFMAX(4u, ((unsigned)t->pos + 3u) & ~3u);
+    unsigned end = start + side*side/4;
+    if (t->pos < 0 || t->pos > t->limit || end > (unsigned)t->limit || end > (1u << 24))
+        return -1;
+    int8_t *dst = (int8_t *)(t->input + start);
+    if (!tr_byte8(dst, side, base, ends[0])) return -1;
+    if (side == 16) {
+        for (int i = 1; i < 4; i++) {
+            int offset = (i >> 1)*cols + (i & 1);
+            int8_t *block = dst + (i >> 1)*128 + (i & 1)*8;
+            if (!tr_byte8(block, 16, base + offset*64, ends[offset*4]))
+                return -1;
+        }
+    }
+    int count = side == 16 ? 4 : 1;
+    for (int i = 0; i < count; i++) {
+        int offset = (i >> 1)*cols + (i & 1);
+        int32_t *p = base + offset*64;
+        int eob = ends[offset*4];
+        if (!eob) continue;
+        if (eob == 1) *p = 0;
+        else if (eob <= 12) {
+            for (int y = 0; y < 4; y++) memset(p + y*8, 0, 4*sizeof(*p));
+        } else memset(p, 0, 64*sizeof(*p));
+    }
+    t->pos = end;
+    return start | (1 << 30);
+}
+
 // A region can pack multiple small transforms into one motion command or
 // split a 32x32 transform among four 16x16 motion commands. Reserve space
 // only on the first nonempty transform. Pad the full square even at edges.
@@ -465,11 +580,10 @@ static int tr_residual(TrTile *t, VP9TileData *td, int plane, int tx, int type,
     int16_t *base = plane ? td->uvblock[plane - 1] : td->block;
     int dim = 4 << tx;
     int cols = (w + dim - 1) >> (2 + tx);
-    // A 16x16 motion job can cover four empty 8x8 transforms.
-    // Check their own EOB bytes without reading unused padding.
-    if (tx == TX_8X8 && side == 16 && !((w | h) & 15)) {
-        int i = ((y >> 3) * cols + (x >> 3)) << 2, j = i + 4*cols;
-        if (!(ends[i] | ends[i+4] | ends[j] | ends[j+4])) return 0;
+    if (tx == TX_8X8 && !td->b->intra && x + side <= w && y + side <= h) {
+        int i = ((y >> 3)*cols + (x >> 3)) << 2;
+        int status = tr_inter8(t, ends + i, (int32_t *)(base + i*32), cols, side);
+        if (status >= 0) return status;
     }
     int offset = 0;
     for (int j = y; j < FFMIN(y + side, h); j += dim) {

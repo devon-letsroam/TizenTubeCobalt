@@ -28,7 +28,8 @@ int tr_begin(void *opaque, int width, int height, int tile_cols, int r0, int r1,
 TrTile *tr_tile(void *opaque, int jobnr);
 void tr_emit(TrTile *tile, int batch, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 int tr_finish_tile(TrTile *tile);
-int tr_submit(void *opaque, const void *filters, int level, int sharpness);
+struct AVCodecContext;
+int tr_submit(void *opaque, struct AVCodecContext *decoder, int level, int sharpness);
 int tr_show_existing(void *opaque, int ref);
 #ifdef __cplusplus
 }

@@ -18,21 +18,27 @@ struct WaveFilters {
     // An extra job only pays off across a long dependency chain.
     static constexpr int splitGap=8;
     struct UV { uint32_t u,v; };
-    struct Bin {
-        std::vector<uint32_t> y[2];
-        std::vector<UV> uv[2];
+    // Separate bin storage so Y and UV push_back operations never
+    // modify a shared cache line. Merge the same order after the join.
+    template<typename T> struct alignas(64) Group {
+        std::vector<T> jobs[maxPasses][2];
+        int passes=0;
     };
-    std::array<Bin,maxPasses> bins;
+    Group<uint32_t> y;
+    Group<UV> uv;
     std::array<int,maxPasses+1> offsets{};
-    int passes=0;
 
     // Bits 18..25 suppress cells on the other side of a split. The mask
     // uses packed lane indices even for chroma, whose source bits alternate.
     template<int ss> void emit(int pass, unsigned pos, int i, bool horizontal, unsigned skip=0) {
         uint32_t code=pos | ((i>>ss)<<12) | (ss<<15) | (unsigned(horizontal)<<16) | (skip<<18);
-        if (ss) bins[pass].uv[horizontal].push_back({code,code|(1u<<17)});
-        else bins[pass].y[horizontal].push_back(code);
-        passes=std::max(passes,pass+1);
+        if (ss) {
+            uv.jobs[pass][horizontal].push_back({code,code|(1u<<17)});
+            uv.passes=std::max(uv.passes,pass+1);
+        } else {
+            y.jobs[pass][horizontal].push_back(code);
+            y.passes=std::max(y.passes,pass+1);
+        }
     }
 
     static uint8x8_t cells(unsigned mask) {
@@ -149,11 +155,13 @@ struct WaveFilters {
         }
     }
 
-    int schedule(const uint32_t *m,int cols,int rows,uint32_t *dst) {
-        if(cols>64 || 2*(cols+2*(rows-1))>maxPasses) return -1;
-        passes=0;
-        plane<0>(m+16,cols,rows);
-        plane<1>(m+32,cols,rows);
+    static bool supports(int cols,int rows) {
+        return cols<=64 && 2*(cols+2*(rows-1))<=maxPasses;
+    }
+
+    int finish(uint32_t *dst) {
+        int passes=std::max(y.passes,uv.passes);
+        y.passes=uv.passes=0;
         offsets[0]=0;
         int cursor=0;
         auto append=[&](auto& b) {
@@ -163,8 +171,8 @@ struct WaveFilters {
             b.clear();
         };
         for (int p=0;p<passes;p++) {
-            for (auto& b:bins[p].y) append(b);
-            for (auto& b:bins[p].uv) append(b);
+            for (auto& b:y.jobs[p]) append(b);
+            for (auto& b:uv.jobs[p]) append(b);
             offsets[p+1]=cursor;
         }
         return passes;
