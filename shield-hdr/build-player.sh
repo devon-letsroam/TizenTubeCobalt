@@ -1,18 +1,14 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-if [ ! -d player/.git ]; then
-  git clone --depth 1 https://github.com/kiwicolt/hdrtube.git player
-fi
-cd player
 rev=19639941814ef9386f3c859a2dd114dff7ed964d
-if [ "$(git rev-parse HEAD)" != "$rev" ]; then
-  git fetch --depth=1 origin "$rev"
-  git switch --detach "$rev"
+if [ ! -e player ]; then
+  git clone --depth 1 https://github.com/kiwicolt/hdrtube.git player
+  if [ "$(git -C player rev-parse HEAD)" != "$rev" ]; then
+    git -C player fetch --depth=1 origin "$rev"
+    git -C player switch --detach "$rev"
+  fi
 fi
-if git apply --check ../player.patch 2>/dev/null; then
-  git apply ../player.patch
-else
-  git apply --reverse --check ../player.patch
-fi
+python3 updates/apply_player.py
+cd player
 exec ./build-local.sh
