@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const { strict: assert } = require('node:assert');
 const { readFileSync } = require('node:fs');
 const { runInNewContext } = require('node:vm');
-const script = readFileSync(process.env.SCRIPT || 'qualityTabs.js','utf8');
+const script = readFileSync(process.env.SCRIPT || require('node:path').join(__dirname, 'qualityTabs.js'),'utf8');
 
 function panel(command) {
   return command.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer
