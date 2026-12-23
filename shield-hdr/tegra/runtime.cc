@@ -16,9 +16,11 @@
 #include <vector>
 #ifdef TEGRA_PLAYER
 #include "direct.h"
-#include "draw.h"
 #include "shaders.h"
 #include <android/log.h>
+#endif
+#if defined(TEGRA_PLAYER) || defined(TEGRA_BENCH)
+#include "draw.h"
 #endif
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -127,6 +129,7 @@ struct Programs {
     VkPhysicalDevice physical{};
     VkPhysicalDeviceMemoryProperties mem{};
     VkQueue queue{}, presentQueue{};
+    bool timedPresent=false;
     VkDescriptorSetLayout bindings{};
     VkPipelineLayout pipelineLayout{};
     VkSampler nearest{},linear{};
@@ -144,7 +147,9 @@ class Translator : private Programs {
     bool compiled=false;
     VkCommandPool pool{};
     VkDescriptorPool descriptors{};
-    int w,h,cols,rows,capacity;
+    // VP9 reconstructs full 8x8 luma blocks, including the padded right
+    // edge. Reference sampling and presentation stop at the visible width.
+    int w,h,visibleWidth,cols,rows,capacity;
     bool verify,decodeOnly;
     bool trace=getenv("TR_TRACE");
     std::array<Frame,slots> ring;
@@ -156,7 +161,10 @@ class Translator : private Programs {
     unsigned head=0,tail=0;
     std::mutex submitLock;
 #ifdef TEGRA_PLAYER
+    int staged=-1; // display thread only
     double drawMs=0;
+    double firstParse=0, firstWait=0, firstSubmit=0;
+    int firstShown=0, firstCount=0;
     unsigned drawSamples=0;
     struct PresentSlot {
         VkQueryPool query{};
@@ -165,12 +173,19 @@ class Translator : private Programs {
         VkFence fence{};
         bool busy=false;
     };
-    PQDraw draw;
     DirectPQ output;
     VkCommandPool displayPool{};
     PresentSlot display[slots]{};
     uint32_t displayCount=0;
     ANativeWindow* surface{};
+#endif
+#if defined(TEGRA_PLAYER) || defined(TEGRA_BENCH)
+    PQDraw draw;
+#endif
+#ifdef TEGRA_BENCH
+    const bool fragment = !decodeOnly && std::getenv("TR_FRAGMENT") != nullptr;
+#else
+    static constexpr bool fragment=false;
 #endif
     Picture rgb;
     Buffer readback;
@@ -211,11 +226,12 @@ class Translator : private Programs {
         if (p.handle) return;
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType=VK_IMAGE_TYPE_2D;
-        ci.extent={unsigned(w),unsigned(out?h:h*3/2),1};
+        ci.extent={unsigned(out?visibleWidth:w),unsigned(out?h:h*3/2),1};
         ci.mipLevels=ci.arrayLayers=1;
         ci.samples=VK_SAMPLE_COUNT_1_BIT;
         ci.tiling=VK_IMAGE_TILING_OPTIMAL;
-        ci.usage=VK_IMAGE_USAGE_STORAGE_BIT;
+        ci.usage=(out && fragment) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+                                     VK_IMAGE_USAGE_STORAGE_BIT;
         ci.format=out?VK_FORMAT_A2B10G10R10_UNORM_PACK32:VK_FORMAT_R16_UINT;
         if (!out) {
             ci.flags=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -320,7 +336,7 @@ class Translator : private Programs {
         VkQueueFamilyProperties q;
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&count,&q);
         require(count && q.timestampValidBits==64 && (q.queueFlags&VK_QUEUE_COMPUTE_BIT),"compute queue");
-        if (external) require((q.queueFlags&VK_QUEUE_GRAPHICS_BIT)!=0,"graphics queue");
+        if (external || fragment) require((q.queueFlags&VK_QUEUE_GRAPHICS_BIT)!=0,"graphics queue");
         VkPhysicalDeviceFeatures features{};
         features.shaderStorageImageExtendedFormats=VK_TRUE;
         // Keep reference reconstruction and RGB conversion on one queue.
@@ -333,9 +349,16 @@ class Translator : private Programs {
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         di.pEnabledFeatures=&features;
 #ifdef TEGRA_PLAYER
+        const char* displayExtensions[]={VK_KHR_SWAPCHAIN_EXTENSION_NAME,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME};
         if (external) {
-            di.enabledExtensionCount=std::size(DirectPQ::deviceExtensions);
-            di.ppEnabledExtensionNames=DirectPQ::deviceExtensions;
+            uint32_t available=0;
+            VK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&available,nullptr));
+            std::vector<VkExtensionProperties> ext(available);
+            VK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&available,ext.data()));
+            for (const auto& e:ext)
+                if (!std::strcmp(e.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) timedPresent=true;
+            di.enabledExtensionCount=timedPresent?2u:1u;
+            di.ppEnabledExtensionNames=displayExtensions;
         }
 #endif
         di.queueCreateInfoCount=1;
@@ -343,16 +366,17 @@ class Translator : private Programs {
         VK(vkCreateDevice(physical,&di,nullptr,&dev));
         vkGetDeviceQueue(dev,0,0,&queue);
         vkGetDeviceQueue(dev,0,qi.queueCount-1,&presentQueue);
-        printf("%s, %dx%d, %d in flight, %s\n",props.deviceName,w,h,slots,
-               decodeOnly?"decode only":"decode + BT.2020 RGB10");
+        printf("%s, %dx%d, %d in flight, %s\n",props.deviceName,visibleWidth,h,slots,
+               decodeOnly?"decode only":fragment?"decode + PQ fragment":"decode + BT.2020 RGB10");
     }
     void initPipelines() {
-        VkDescriptorSetLayoutBinding layoutBindings[7]{};
+        VkDescriptorSetLayoutBinding layoutBindings[8]{};
         for (unsigned i=0;i<7;++i)
             layoutBindings[i]={i,types[i],1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-        if (external) layoutBindings[5].stageFlags|=VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (external || fragment) layoutBindings[5].stageFlags|=VK_SHADER_STAGE_FRAGMENT_BIT;
+        layoutBindings[7]={7,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount=7;
+        li.bindingCount=8;
         li.pBindings=layoutBindings;
         VK(vkCreateDescriptorSetLayout(dev,&li,nullptr,&bindings));
         VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Params)};
@@ -364,7 +388,7 @@ class Translator : private Programs {
         VK(vkCreatePipelineLayout(dev,&pl,nullptr,&pipelineLayout));
         const char *names[]={"inter4.spv","inter8.spv","inter16.spv",
                              "intra.spv","filter.spv","output.spv"};
-        for (int i=0;i<(external?5:6);++i) pipeline(i,names[i]);
+        for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i]);
         pipeline(6,"large.spv");
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.addressModeU=si.addressModeV=si.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -377,10 +401,11 @@ class Translator : private Programs {
         cp.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         VK(vkCreateCommandPool(dev,&cp,nullptr,&pool));
         const uint32_t count=external?2*slots:slots;
-        VkDescriptorPoolSize sizes[]={{types[0],count},{types[1],count*2},{types[2],count*4}};
+        VkDescriptorPoolSize sizes[]={{types[0],count},{types[1],count*2},{types[2],count*4},
+                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,count}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dp.maxSets=count;
-        dp.poolSizeCount=3;
+        dp.poolSizeCount=4;
         dp.pPoolSizes=sizes;
         VK(vkCreateDescriptorPool(dev,&dp,nullptr,&descriptors));
     }
@@ -400,7 +425,15 @@ class Translator : private Programs {
         qi.queryType=VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount=stamps;
         if (!external) VK(vkCreateQueryPool(dev,&qi,nullptr,&f.query));
-        allocate(f.input,capacity*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        allocate(f.input,capacity*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        VkDescriptorBufferInfo weights{f.input.handle,0,TR_DC_BASE*4};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet=f.descriptors;
+        write.dstBinding=7;
+        write.descriptorCount=1;
+        write.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo=&weights;
+        vkUpdateDescriptorSets(dev,1,&write,0,nullptr);
         int32_t *table=reinterpret_cast<int32_t *>(f.input.words);
         tr_filter_table(table);
         for (int i=0;i<16;++i) {
@@ -409,6 +442,12 @@ class Translator : private Programs {
             a[3]=128-i*8;
             a[4]=i*8;
         }
+        // Convert once per ring slot. Each coefficient is an exact binary
+        // fraction and the eight-tap dot product stays exact at ten bits.
+        for (int i=0;i<TR_DC_BASE;++i) {
+            const float coeff=table[i]*(1.f/128.f);
+            std::memcpy(table+i,&coeff,sizeof(coeff));
+        }
         // Signed-byte residuals with zero pitch repeat this row indefinitely.
         for (unsigned byte=0;byte<256;++byte)
             std::fill_n(f.input.words+TR_DC_BASE+byte*4,4,byte*0x01010101u);
@@ -416,7 +455,7 @@ class Translator : private Programs {
     void bind(Frame& f) {
         Picture& dst=pictures[f.destination];
         transition(f.cmd,dst);
-        if (!external) transition(f.cmd,rgb);
+        if (!external && !fragment) transition(f.cmd,rgb);
         VkDescriptorBufferInfo info{f.input.handle,0,VK_WHOLE_SIZE};
         VkDescriptorImageInfo image[7]{};
         image[1]={VK_NULL_HANDLE,dst.view,layout};
@@ -433,7 +472,7 @@ class Translator : private Programs {
             writes[i].pBufferInfo=&info;
             writes[i].pImageInfo=image+i;
         }
-        vkUpdateDescriptorSets(dev,external?6:7,writes,0,nullptr);
+        vkUpdateDescriptorSets(dev,(external || fragment)?6:7,writes,0,nullptr);
         vkCmdBindDescriptorSets(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,
                                 &f.descriptors,0,nullptr);
     }
@@ -529,9 +568,10 @@ class Translator : private Programs {
                     vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[k]);
                     bound=k;
                 }
+                // Two 4x4 jobs share a warp. Each chunk is indexed independently.
                 for (int base=0;base<count;base+=65535) {
                     int n=std::min(count-base,65535);
-                    dispatch(f.cmd,{w,h,first+4*base,n},n);
+                    dispatch(f.cmd,{w,h,first+4*base,n,visibleWidth},k==0?(n+1)/2:n);
                 }
             }
             int start=cursor;
@@ -555,7 +595,7 @@ class Translator : private Programs {
                 if (k>=3) barrier(f.cmd);
                 for (int base=0;base<count;base+=65535) {
                     const int n=std::min(count-base,65535);
-                    dispatch(f.cmd,{w,h,start+4*base,n},n);
+                    dispatch(f.cmd,{w,h,start+4*base,n,visibleWidth},k==0?(n+1)/2:n);
                 }
             }
             if (k==2) {
@@ -615,10 +655,13 @@ class Translator : private Programs {
 
 public:
     Translator(int width,int height,bool read,bool raw) :
-        w(width),h(height),cols((w+63)/64),rows((h+63)/64),
+        w((width+7)&~7),h(height),visibleWidth(width),cols((w+63)/64),rows((h+63)/64),
         capacity(tableWords+cols*rows*(3072+1536+128+directWords[4])),verify(read),decodeOnly(raw),
         depth(w*h*3/32) {
-        require((w==3840 && h==2160) || (w==2560 && h==1440), "unsupported dimensions");
+        require((width==3840 && h==2160) || (width==2560 && h==1440) ||
+                (width==1920 && h==1080) || (width==1280 && h==720) ||
+                (width==854 && h==480) || (width==640 && h==360) ||
+                (width==426 && h==240) || (width==256 && h==144), "unsupported dimensions");
     }
     void prepare(bool attached) {
         external=attached;
@@ -641,6 +684,9 @@ public:
         initPools();
         for (auto& f:ring) initFrame(f);
         if (!external) allocate(rgb,true);
+#ifdef TEGRA_BENCH
+        if (fragment) VK(draw.open(dev,pipelineLayout,visibleWidth,h));
+#endif
 #ifdef TEGRA_PLAYER
         if (external) initDisplay();
 #endif
@@ -648,7 +694,7 @@ public:
         std::fill_n(dpb,8,-1);
     }
     int begin(int width,int height,int n,int a,int b,int c,int refresh,int hidden,int show=-1) {
-        if (w!=width || h!=height || n<1 || n>64 || n>cols || unsigned(a)>7 ||
+        if (visibleWidth!=width || h!=height || n<1 || n>64 || n>cols || unsigned(a)>7 ||
             unsigned(b)>7 || unsigned(c)>7 || show>7 || (show>=0 && dpb[show]<0)) return -1;
         auto start=Clock::now();
         Frame& f=current();
@@ -700,6 +746,22 @@ public:
         return 0;
     }
     TrTile *tile(int n) { return n<0||n>=tiles?nullptr:&commands[n].tile; }
+#ifdef TEGRA_BENCH
+    // Same conversion and attachment format as the player. A single
+    // offscreen target avoids display pacing and needs no present queue.
+    void drawOffscreen(Frame& f) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.srcAccessMask=b.dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.image=rgb.handle;
+        b.subresourceRange=color;
+        constexpr auto outputStage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        vkCmdPipelineBarrier(f.cmd,outputStage,outputStage,0,0,nullptr,0,nullptr,1,&b);
+        VK(draw.record(f.cmd,f.descriptors,rgb.view));
+    }
+#endif
     int submit(const void *filter,int level,int sharpness) {
         Frame& f=current();
         f.parse=ms(f.start);
@@ -716,10 +778,14 @@ public:
             stamp(f,2);
             stamp(f,3);
         } else if (encode(f,filter,level,sharpness)<0) return -1;
+#ifdef TEGRA_BENCH
+        if (fragment && !f.hidden) drawOffscreen(f);
+        else
+#endif
         if (!decodeOnly && !f.hidden) {
             barrier(f.cmd);
             vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[5]);
-            dispatch(f.cmd,{w,h},(w+31)/32,(h+3)/4);
+            dispatch(f.cmd,{w,h,0,0,visibleWidth},(visibleWidth+31)/32,(h+3)/4);
         }
         stamp(f,4);
         if (verify && !f.hidden) transfer(f);
@@ -734,6 +800,22 @@ public:
         }
         f.busy=true;
         f.upload=ms(start);
+#ifdef TEGRA_PLAYER
+        if (external && h==2160 && serial<120) {
+            firstParse+=f.parse;
+            firstWait+=f.wait;
+            firstSubmit+=f.upload;
+            firstShown+=!f.hidden;
+            ++firstCount;
+            if (serial+1==4 || serial+1==12 || (serial+1)%24==0) {
+                __android_log_print(ANDROID_LOG_INFO,"ShieldHDR",
+                    "Tegra coded=%d last=%d visible=%d parse %.2f wait %.2f submit %.2f ms/coded",
+                    serial+1,firstCount,firstShown,firstParse/firstCount,firstWait/firstCount,firstSubmit/firstCount);
+                firstParse=firstWait=firstSubmit=0;
+                firstCount=firstShown=0;
+            }
+        }
+#endif
         for (int i=0;i<8;++i) if (f.mask&(1<<i)) dpb[i]=f.destination;
         ++serial;
         if (!f.hidden) {
@@ -748,7 +830,7 @@ public:
         return 0;
     }
     int show(int slot) {
-        if (slot<0 || begin(w,h,1,0,0,0,0,0,slot)<0) return -1;
+        if (slot<0 || begin(visibleWidth,h,1,0,0,0,0,0,slot)<0) return -1;
         return submit(nullptr,0,0);
     }
     const uint16_t *read() {
@@ -766,7 +848,7 @@ public:
     // Presentation has a separate command pool because Media3 schedules it
     // on a different thread. The same queue orders reference reads and writes.
     void initDisplay() {
-        VK(draw.open(dev,pipelineLayout,w,h));
+        VK(draw.open(dev,pipelineLayout,visibleWidth,h));
         VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cp.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         VK(vkCreateCommandPool(dev,&cp,nullptr,&displayPool));
@@ -789,15 +871,29 @@ public:
         }
     }
 
-    // 1 means queued, 0 means permanent failure, -1 means a late frame.
-    int present(int index,ANativeWindow* window,float rate,const float *md) {
-        if (!window || !external || unsigned(index)>=pictures.size()) return false;
+    // The display thread may prepare its swapchain while the first
+    // keyframe is still being decoded. No picture is queued here.
+    bool openOutput(ANativeWindow* window,float rate,const float *md) {
+        if (!window || !external) return false;
         if (!surface) {
-            std::lock_guard<std::mutex> lock(submitLock);
-            VK(output.open(instance,physical,dev,presentQueue,0,window,w,h,slots,rate,md));
-            surface=window;
+            auto start=Clock::now();
+            {
+                // Opening a swapchain does not submit any decode work. The
+                // error path may wait for the presentation queue during cleanup.
+                std::unique_lock<std::mutex> lock(submitLock,std::defer_lock);
+                if (h!=2160 || queue==presentQueue) lock.lock();
+                VK(output.open(instance,physical,dev,presentQueue,0,window,visibleWidth,h,slots,rate,md));
+                surface=window;
+            }
+            if (h==2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR",
+                "Tegra 4K swapchain %.1fms sharedQueue=%d",ms(start),int(presentQueue==queue));
         }
-        if (surface!=window) return false;
+        return surface==window;
+    }
+    // Draw one picture ahead. Cobalt still decides whether to present
+    // or discard it. Only one acquired image can be outstanding at a time.
+    int stage(int index,ANativeWindow* window,float rate,const float *md) {
+        if (staged>=0 || unsigned(index)>=pictures.size() || !openOutput(window,rate,md)) return false;
         auto& s=display[displayCount%slots];
         if (s.busy) {
             VK(vkWaitForFences(dev,1,&s.fence,VK_TRUE,UINT64_C(350000000)));
@@ -843,10 +939,18 @@ public:
         output.sync(si);
         std::unique_lock<std::mutex> lock(submitLock);
         VK(vkQueueSubmit(queue,1,&si,s.fence));
-        if (presentQueue!=queue) lock.unlock();
         s.busy=true;
         ++displayCount;
-        VK(output.present());
+        staged=index;
+        return true;
+    }
+    int finishPicture(int index,int64_t deadlineNs) {
+        if (staged<0 || index!=staged) return false;
+        std::unique_lock<std::mutex> lock(submitLock,std::defer_lock);
+        if (deadlineNs>=0 && presentQueue==queue) lock.lock();
+        if (deadlineNs<0) VK(output.discard(display[(displayCount-1)%slots].fence));
+        else VK(output.present(timedPresent?uint64_t(deadlineNs):0));
+        staged=-1;
         return true;
     }
 #endif
@@ -870,8 +974,10 @@ public:
         try { drain(); } catch (...) {}
 #endif
         const bool healthy=vkDeviceWaitIdle(dev)==VK_SUCCESS;
-#ifdef TEGRA_PLAYER
+#if defined(TEGRA_PLAYER) || defined(TEGRA_BENCH)
         draw.close();
+#endif
+#ifdef TEGRA_PLAYER
         output.close();
         for (auto& s:display) if(s.query) vkDestroyQueryPool(dev,s.query,nullptr);
         if (displayPool) vkDestroyCommandPool(dev,displayPool,nullptr);
@@ -961,14 +1067,26 @@ void gpu_prepare() {
     pending->prepare(true);
 }
 void *gpu_player(int w,int h) {
+    auto start=Clock::now();
     auto trans=std::make_unique<Translator>(w,h,false,true);
     trans->init(true);
+    if (h==2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR","Tegra 4K setup %.1fms",ms(start));
     return trans.release();
 }
 int gpu_take(void *p) {return gpu(p).take();}
 void gpu_release(void *p,int index) {gpu(p).release(index);}
 void gpu_flush(void *p) {gpu(p).reset();}
-int gpu_present(void *p,int index,ANativeWindow *window,float fps,const float *md) {
-    return gpu(p).present(index,window,fps,md);
+int gpu_open_output(void *p,ANativeWindow *window,float fps,const float *md) {
+    return gpu(p).openOutput(window,fps,md);
+}
+int gpu_stage(void *p,int index,ANativeWindow *window,float fps,const float *md) {
+    return gpu(p).stage(index,window,fps,md);
+}
+int gpu_finish(void *p,int index,int64_t deadlineNs) {
+    return gpu(p).finishPicture(index,deadlineNs);
+}
+int gpu_present(void *p,int index,ANativeWindow *window,float fps,const float *md,uint64_t deadlineNs) {
+    int result=gpu_stage(p,index,window,fps,md);
+    return result==1?gpu_finish(p,index,int64_t(deadlineNs)):result;
 }
 #endif

@@ -1,0 +1,149 @@
+// Loaded once per document. Host polls __shieldRange.sync(preferHdr, playingHdr).
+// Use the same popup renderer as TizenTube. The TV owns all keys and focus.
+(() => {
+  if (window.__shieldRange) return;
+  const path = ['openPopupAction', 'popup', 'overlaySectionRenderer', 'overlay',
+    'overlayTwoPanelRenderer', 'actionPanel', 'overlayPanelRenderer', 'content',
+    'overlayPanelItemListRenderer'];
+  let preferred = 'HDR', playing = '', pending = '', owner, wrapper, registry, retry = 0;
+  const text = label => label?.simpleText || label?.content || label?.runs?.map(run => run.text).join('') || '';
+  const selected = endpoint => {
+    const a = endpoint?.signalAction;
+    return a?.signal === 'POPUP_BACK' && (a.shieldRange === 'HDR' || a.shieldRange === 'SDR')
+      ? a.shieldRange : '';
+  };
+  function choice(mode) {
+    const active = playing === mode, checked = preferred === mode;
+    const detail = active ? 'Playing now' : mode === 'HDR' ? 'When available' : 'Standard dynamic range';
+    return { compactLinkRenderer: {
+      title: { simpleText: mode },
+      subtitle: { simpleText: detail },
+      secondaryIcon: { iconType: checked ? 'RADIO_BUTTON_CHECKED' : 'RADIO_BUTTON_UNCHECKED' },
+      serviceEndpoint: { signalAction: { signal: 'POPUP_BACK', shieldRange: mode } }
+    }};
+  }
+  const rangeId = 'shield-range';
+  const status = () => !playing ? preferred + ' preferred'
+    : playing === preferred ? 'Playing ' + playing
+    : preferred + ' preferred · Playing ' + playing;
+  const back = () => ({ signalAction: { signal: 'POPUP_BACK' } });
+  // This is the same two-panel modal used by TizenTube's settings. Opening
+  // the command again refreshes the state even when the parent was cached.
+  function rangePanel() {
+    const header = { overlayPanelHeaderRenderer: {
+      title: { simpleText: 'HDR / SDR' }, subtitle: { simpleText: status() }
+    }};
+    const content = { overlayPanelItemListRenderer: {
+      items: [choice('HDR'), choice('SDR')], selectedIndex: preferred === 'HDR' ? 0 : 1
+    }};
+    const overlayTwoPanelRenderer = {
+      actionPanel: { overlayPanelRenderer: { header, content } },
+      backButton: { buttonRenderer: {
+        accessibilityData: { accessibilityData: { label: 'Back' } }, command: back()
+      }}
+    };
+    return { openPopupAction: { uniqueId: rangeId, popupType: 'MODAL', popup: {
+      overlaySectionRenderer: { overlay: { overlayTwoPanelRenderer }, dismissalCommand: back() }
+    }}};
+  }
+  function settings(items, node) {
+    const links = items.map(item => item?.compactLinkRenderer);
+    if (links.some(link => link?.serviceEndpoint?.openPopupAction?.uniqueId === rangeId)) return node;
+    const quality = links.findIndex(link => link?.icon?.iconType === 'VIDEO_QUALITY' ||
+        /^(?:video )?quality$/i.test(text(link?.title).trim()));
+    // The speed icon is a second stable marker for translated TV menus.
+    if (quality < 0 && !links.some(link =>
+        ['SPEEDOMETER', 'SLOW_MOTION_VIDEO'].includes(link?.icon?.iconType))) return node;
+    const at = quality >= 0 ? quality + 1 : items.length;
+    const row = { compactLinkRenderer: {
+      title: { simpleText: 'HDR / SDR' }, subtitle: { simpleText: status() },
+      icon: { iconType: 'VIDEO_QUALITY' }, secondaryIcon: { iconType: 'CHEVRON_RIGHT' },
+      serviceEndpoint: rangePanel()
+    }};
+    const next = { ...node, items: [...items.slice(0, at), row, ...items.slice(at)] };
+    if (Number.isInteger(node.selectedIndex) && node.selectedIndex >= at && node.selectedIndex < items.length)
+      next.selectedIndex++;
+    return next;
+  }
+  function decorate(command) {
+    const popup = command?.openPopupAction;
+    if (!popup) return command;
+    const id = popup.uniqueId || '';
+    if (id === rangeId) return rangePanel();
+    if (/^tt-|caption|subtitle|speed/i.test(id)) return command;
+    let node = command;
+    const parents = [];
+    for (const key of path) {
+      parents.push(node);
+      node = node[key];
+      if (!node) return command;
+    }
+    const items = node.items;
+    if (!Array.isArray(items) || !items.length || items.some(item =>
+        selected(item?.compactLinkRenderer?.serviceEndpoint))) return command;
+    const rebuild = value => {
+      for (let j = path.length - 1; j >= 0; j--) value = { ...parents[j], [path[j]]: value };
+      return value;
+    };
+    if (id === 'playback-settings') {
+      const next = settings(items, node);
+      return next === node ? command : rebuild(next);
+    }
+    const panelIndex = path.length - 2;
+    const panel = parents[panelIndex];
+    const h = panel.header?.overlayPanelHeaderRenderer;
+    const header = text(h?.title);
+    const resolution = /(?:^|\s)(?:144|240|360|480|720|1080|1440|2160|4320)p(?:24|25|30|48|50|60)?(?:\s|$)/i;
+    const hasSize = items.some(item => resolution.test(text(item?.compactLinkRenderer?.title)));
+    const hasQualityAction = items.some(item => {
+      const ep = item?.compactLinkRenderer?.serviceEndpoint;
+      return [ep, ...(ep?.commandExecutorCommand?.commands || [])].some(c =>
+        c && Object.keys(c).some(k => /^(?:select|set)(?:video|playback)?quality(?:command|endpoint)$/i.test(k)));
+    });
+    if (!hasQualityAction && !(hasSize && (/quality/i.test(id) || /^\s*(?:video )?quality\s*$/i.test(header)))) return command;
+    // Copy only the popup path. Preserve each stock item, tracking field and endpoint.
+    const i = node.selectedIndex ?? 0;
+    node = { ...node, items: [choice('HDR'), choice('SDR'), ...items] };
+    if (Number.isInteger(i) && i >= 0 && i < items.length) node.selectedIndex = i + 2;
+    if (header && !h.subtitle && !h.image && !h.style && !h.tabs && !h.buttons) {
+      parents[panelIndex] = { ...panel, header: { ...panel.header, overlayPanelHeaderRenderer:
+        { ...h, subtitle: { simpleText: status() } } } };
+    }
+    return rebuild(node);
+  }
+  function attach() {
+    const table = window._yttv;
+    if (!table || (registry === table && wrapper && owner.resolveCommand === wrapper)) return;
+    if (registry !== table) { owner = wrapper = null; retry = 0; registry = table; }
+    if (performance.now() < retry) return;
+    retry = performance.now() + 1000;
+    for (const key in table) {
+      const target = table[key]?.instance;
+      const base = target?.resolveCommand;
+      if (typeof base !== 'function') continue;
+      const next = function(command) {
+        try {
+          const mode = selected(command);
+          if (mode) preferred = pending = mode;
+          else if (command?.openPopupAction) arguments[0] = decorate(command);
+        } catch (_) { /* A changed menu schema leaves the original command intact. */ }
+        return base.apply(this, arguments);
+      };
+      Object.assign(next, base);
+      target.resolveCommand = next;
+      owner = target;
+      wrapper = next;
+      break;
+    }
+  }
+  window.__shieldRange = {
+    sync(preferHdr, playingHdr) {
+      const result = pending;
+      pending = '';
+      preferred = result || (preferHdr ? 'HDR' : 'SDR');
+      playing = playingHdr == null ? '' : playingHdr ? 'HDR' : 'SDR';
+      try { attach(); } catch (_) { /* Unsupported app revisions keep their stock menu. */ }
+      return result;
+    }
+  };
+})();

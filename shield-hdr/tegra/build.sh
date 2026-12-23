@@ -29,13 +29,13 @@ for name in translate_frame translate_block; do
         -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -I"$libs/config" -I"$ff" \
         -I"$ff/libavcodec" -I"$ff/compat/stdbit" -c "$name.c" -o "$name.o"
 done
+for shader in triangle.vert pq.frag; do
+    name="${shader%%.*}"
+    "$shaders/glslc" -O --target-env=vulkan1.1 "$src/$shader" -o "$name.spv"
+    "$shaders/spirv-val" --target-env vulkan1.1 "$name.spv"
+    "$shaders/glslc" -O --target-env=vulkan1.1 -mfmt=c "$src/$shader" -o "$name.inc"
+done
 if [[ ${3:-} == --player ]]; then
-    for shader in triangle.vert pq.frag; do
-        name="${shader%%.*}"
-        "$shaders/glslc" -O --target-env=vulkan1.1 "$src/$shader" -o "$name.spv"
-        "$shaders/spirv-val" --target-env vulkan1.1 "$name.spv"
-        "$shaders/glslc" -O --target-env=vulkan1.1 -mfmt=c "$src/$shader" -o "$name.inc"
-    done
     python3 "$src/shaders.py" > shaders.h
     "$cc++" "${common[@]}" -I. -DTEGRA_PLAYER -fPIC -std=c++17 -shared \
         -Wl,--no-undefined,--exclude-libs,ALL,-z,max-page-size=16384 \
@@ -44,6 +44,6 @@ if [[ ${3:-} == --player ]]; then
         -o libtegravp9.so
     exit
 fi
-"$cc++" "${common[@]}" -std=c++17 "$src/test.cc" "$src/runtime.cc" \
+"$cc++" "${common[@]}" -std=c++17 -DTEGRA_BENCH -I. "$src/test.cc" "$src/runtime.cc" \
     translate_frame.o translate_block.o "${link[@]}" -lvulkan -o translator
 "$cc++" "${common[@]}" -std=c++17 -DREFERENCE "$src/test.cc" "${link[@]}" -o ref

@@ -73,9 +73,10 @@ void inspect(const AVFrame* frame, const Options& opts, int index, void* opaque)
 #else
   const auto* y = reinterpret_cast<const uint8_t*>(gpu_readback(opaque));
   require(y, "GPU readback failed");
-  const auto* u = y + 2 * w * h;
-  const uint8_t* planes[] = {y, u, u + w};
-  const int strides[] = {2 * w, 2 * w, 2 * w};
+  const int pitch = (w + 7) & ~7;
+  const auto* u = y + 2 * pitch * h;
+  const uint8_t* planes[] = {y, u, u + pitch};
+  const int strides[] = {2 * pitch, 2 * pitch, 2 * pitch};
 #endif
   FILE* file = dump ? fopen(dumpPath, "wb") : nullptr;
   require(!dump || file, "open frame dump");
@@ -84,16 +85,18 @@ void inspect(const AVFrame* frame, const Options& opts, int index, void* opaque)
   for (int c = 0; c < 3; ++c) {
     const int rows = c ? h / 2 : h;
     const size_t bytes = c ? w : 2 * w;
-    require(planes[c] && strides[c] >= int(bytes) && !(bytes % 8), "invalid picture layout");
+    require(planes[c] && strides[c] >= int(bytes), "invalid picture layout");
     for (int row = 0; row < rows; ++row) {
       const uint8_t* line = planes[c] + row * strides[c];
       if (file) require(fwrite(line, 1, bytes, file) == bytes, "write frame dump");
       if (opts.crc) {
-        for (size_t i = 0; i < bytes; i += 8) {
+        size_t i = 0;
+        for (; i + 8 <= bytes; i += 8) {
           uint64_t word;
           memcpy(&word, line + i, sizeof(word));
           crc[c] = __crc32cd(crc[c], word);
         }
+        for (; i < bytes; ++i) crc[c] = __crc32cb(crc[c], line[i]);
       }
     }
   }
@@ -106,7 +109,7 @@ int main(int argc, char** argv) {
   setbuf(stdout, nullptr);
   const auto opts = parse(argc, argv);
   int w, h;
-  const auto packets = readClip(argv[1], w, h);
+  const auto packets = readClip(argv[1], w, h, true);
   const int perRun = std::min(int(packets.size()), opts.limit);
   require(opts.dump <= perRun * opts.runs, "dump index exceeds visible frame count");
   const auto* codec = avcodec_find_decoder(AV_CODEC_ID_VP9);
@@ -115,6 +118,7 @@ int main(int argc, char** argv) {
   auto* packet = av_packet_alloc();
   auto* frame = av_frame_alloc();
   require(dec && packet && frame, "allocation");
+  dec->max_pixels = int64_t((w + 63) & ~63) * ((h + 63) & ~63);
   dec->thread_count = opts.threads;
   dec->thread_type = FF_THREAD_SLICE;
   dec->err_recognition = AV_EF_EXPLODE;

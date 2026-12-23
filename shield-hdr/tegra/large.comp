@@ -11,6 +11,8 @@
 layout(local_size_x = LANES) in;
 layout(std430, binding=0) readonly buffer Input { uint data[]; };
 layout(std430,binding=0) readonly buffer Blocks { uvec4 block[]; };
+// Every lane in a warp normally reads the same two weight vectors.
+layout(std140,binding=7) uniform FilterWeights { vec4 taps[128]; };
 layout(binding=1, r16ui) writeonly uniform uimage2D dstFrame;
 layout(binding=2) uniform usampler2D ref0;
 layout(binding=3) uniform usampler2D ref1;
@@ -30,10 +32,12 @@ ivec4 gatherAt(int index, vec2 p) {
 }
 
 vec4 filter8(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h, int k) {
-    vec4 w0=vec4(ivec4(block[k/4]));
-    vec4 w1=vec4(ivec4(block[k/4+1]));
+    vec4 w0=taps[k/4];
+    vec4 w1=taps[k/4+1];
     vec4 sum=(a*w0.x+b*w0.y+c*w0.z+d*w0.w)+(e*w1.x+f*w1.y+g*w1.z+h*w1.w);
-    return floor(clamp((sum+64.0)*(1.0/128.0), 0.0, 1023.0));
+    // Final conversion to integer pixels truncates. Only the horizontal
+    // intermediate needs an explicit floor before the vertical stage.
+    return clamp(sum+0.5, 0.0, 1023.0);
 }
 vec4 across(vec4 a, vec4 e, int k) {
     uint lane=gl_SubgroupInvocationID;
@@ -60,7 +64,7 @@ ivec4 predict(int index, ivec2 start, int cx, int cy, int lane) {
         a=across(a,e,cx*4);
     }
     if (cy==0) return ivec4(a);
-    tmp[lane]=a;
+    tmp[lane]=floor(a);
     barrier();
     return lane<W*W ? ivec4(down(lane,cy*4)):ivec4(0);
 }
@@ -93,8 +97,14 @@ void main() {
         }
     }
     uvec4 v=uvec4(clamp(value,0,1023));
-    imageStore(dstFrame,pos+delta,uvec4(v.x));
-    imageStore(dstFrame,pos+delta+ivec2(1,0),uvec4(v.y));
-    imageStore(dstFrame,pos+delta+ivec2(0,1),uvec4(v.z));
-    imageStore(dstFrame,pos+delta+1,uvec4(v.w));
+    // Exchange the odd and even columns of neighboring half-rows. Each
+    // store now covers contiguous pixels instead of alternate columns.
+    bool right=(lane&(W/2))!=0;
+    uvec2 hx=subgroupShuffleXor(right?v.xz:v.yw,W/2);
+    v=right?uvec4(hx.x,v.y,hx.y,v.w):uvec4(v.x,hx.x,v.z,hx.y);
+    ivec2 outPos=pos+ivec2((delta.x&(W-1))+int(right),delta.y);
+    imageStore(dstFrame,outPos,uvec4(v.x));
+    imageStore(dstFrame,outPos+ivec2(W,0),uvec4(v.y));
+    imageStore(dstFrame,outPos+ivec2(0,1),uvec4(v.z));
+    imageStore(dstFrame,outPos+ivec2(W,1),uvec4(v.w));
 }

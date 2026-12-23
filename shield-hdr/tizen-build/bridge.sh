@@ -8,5 +8,6 @@ mkdir -p compiled
 javac -source 8 -target 8 -classpath "$sdk" -d compiled bridge/*.java
 d8 --lib "$sdk" --min-api 26 --classpath compiled --output compiled compiled/dev/cobalt/coat/ShieldHdr*.class
 cp compiled/classes.dex src/classes4.dex
+cp qualityTabs.js src/assets/shield-range.js
 ./build.sh
 unzip -l TizenTube-HDR.apk | grep classes4.dex

@@ -395,6 +395,7 @@ void tr_init_dsp(void)
     // A 10-bit dummy predictor of 512 would clip some real residuals.
     // A 12-bit target centered on 2048 preserves the entire useful range
     // [-1023,1023]. Final reconstruction clips only after adding prediction.
+    tr_init_scans();
     ff_vp9dsp_init(&tr_wide, 12, 1);
 }
 
@@ -535,7 +536,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
         int sy = (int)((origin >> 12) & 4095) + (my >> 4) - (py ? 3 : 0);
         int left = p == 2 ? t->width / 2 : 0, top = uv ? t->height : 0;
         if (sx >= left && sy >= top &&
-            sx + w + (px ? 8 : 0) <= left + (t->width >> uv) &&
+            sx + w + (px ? 8 : 0) <= left + (td->s->w >> uv) &&
             sy + h + (py ? 8 : 0) <= top + (t->height >> uv)) {
             int kernel = origin >> 28;
             source = (sx + 1) | ((sy + 1) << 16);

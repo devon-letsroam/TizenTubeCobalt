@@ -2,6 +2,12 @@
 
 The Android fork keeps Cobalt's playback controls, audio, captions and timeline. The separate HDR Tube package checks the current public YouTube video and draws video into a second Android surface. Both apps must be signed with the same local key. The decoder receives a video ID and playback timing, without YouTube account credentials. This requires an additional media stream and extra bandwidth.
 
+## Choose HDR or SDR
+
+In TizenTube HDR, open playback settings and choose **HDR / SDR**. A pair of native radio buttons selects the preferred range. The same choices appear above the resolutions when YouTube's Quality popup exposes a recognized list. The checkmark shows the saved choice. **Playing now** describes the active video layer, so it can say SDR while HDR is starting or unavailable. Selecting SDR closes the additional layer and leaves Cobalt in control. Selecting HDR retries the current video after a fallback.
+
+The plugin reuses TizenTube's command resolver, panel, list, radio icons, remote focus and Back command. It does not intercept remote keys. An unknown popup is left alone. The menu tests use representative TV commands. Verify the current YouTube layout on the target device after an update. Run `node --test qualityTabs.test.cjs` from `tizen-build` to exercise the command handlers.
+
 ## Build locally
 
 - Use the Mac Android SDK, Android Studio JBR, build-tools 36.0.0, platform 36, NDK 27.1.12297006 and a private Android debug keystore in the standard location. Keep that key for upgrades.
@@ -15,7 +21,7 @@ Re-run the host refresh tool for new Cobalt releases. It checks the APK signer, 
 
 ## Playback and limits
 
-The packaged Tegra decoder in [tegra](tegra) handles 2560×1440 and 3840×2160 10-bit VP9 profile 2 with limited-range BT.2020 PQ on 64-bit Shield. The tested NVIDIA VP9 hardware decoder rejected profile 2. FFmpeg reads the compressed tiles on the CPU and prepares prediction and residual data. Vulkan reconstructs reference pictures, filters edges and draws the final image directly to an RGB10A2 swapchain. The app checks the buffer format and BT.2020 PQ dataspace and passes through available mastering and light-level metadata. Highlight detail depends on the supplied video and the TV’s tone mapping. There is no Dolby Vision conversion or SDR-to-HDR effect.
+The packaged Tegra decoder in [tegra](tegra) handles up to 3840×2160 10-bit VP9 profile 2 with limited-range BT.2020 PQ on 64-bit Shield. The tested NVIDIA VP9 hardware decoder rejected profile 2. FFmpeg reads the compressed tiles on the CPU and prepares prediction and residual data. Vulkan reconstructs reference pictures, filters edges and draws the final image directly to an RGB10A2 swapchain. The app checks the buffer format and BT.2020 PQ dataspace and passes through available mastering and light-level metadata. Highlight detail depends on the supplied video and the TV’s tone mapping. There is no Dolby Vision conversion or SDR-to-HDR effect.
 
 The plugin keeps Cobalt playing during startup. It compiles shaders while the app opens, retains one idle set of GPU programs between videos and releases per-video buffers on close. The extra layer is opaque so Android can skip drawing the video behind it. Cobalt still owns all input, menus and audio. The Quality row identifies the active HDR source. Its frame rate is the source rate. A 4K60 recording under evaluation is marked as a test.
 
@@ -26,11 +32,15 @@ The plugin keeps Cobalt playing during startup. It compiles shaders while the ap
 
 ## Verify the packaged decoder
 
-After building the companion, run `./tegra/build.sh player /path/to/out` for the CPU reference, translator and SPIR-V files. Copy the two executables, all SPIR-V files and a short 10-bit VP9 IVF clip to a temporary working directory on the Shield. Run `./ref sample.ivf --crc` and `./translator sample.ivf --crc` there. Compare every `frame` line across all three visible planes. Run without `--crc` for throughput. The offscreen benchmark uses a compute color conversion. The Android player uses the fragment shader in `pq.frag`. The JNI smoke test in `TegraVp9.java` also exercises flush, output lifetime and reopen.
+After building the companion, run `./tegra/build.sh player /path/to/out` for the CPU reference, translator and SPIR-V files. Copy the two executables, all SPIR-V files and a short 10-bit VP9 IVF clip to a temporary working directory on the Shield. Run `./ref sample.ivf --crc` and `./translator sample.ivf --crc` there. Compare every `frame` line across all three visible planes. Run without `--crc` for throughput. The default offscreen benchmark uses a compute color conversion. Set `TR_FRAGMENT=1` when testing the player's final RGB10 fragment stage. The Android player uses the fragment shader in `pq.frag`. The optional `TR_TRACE=1` per-frame timings can be analyzed with `tegra/budget.py`. The JNI smoke test in `TegraVp9.java` also exercises flush, output lifetime and reopen.
 
 For actual playback use `adb logcat -s ShieldHDR:I HDRTube:W` to check source, drift, buffer, dropped frames and surface submissions. Use `dumpsys SurfaceFlinger` for the visible source crop, dataspace and active color mode. Find the exact video layer name using `dumpsys SurfaceFlinger --list`. Measure the second timestamp column of `dumpsys SurfaceFlinger --latency "layer name"`, excluding zero, pending and repeated samples. Check the TV's HDR indicator separately.
 
-On the Shield TV Pro, all 360 visible YUV frame checksums across two 4K recordings and one 1440p live capture matched the CPU reference. One 509-frame sample of visible 1440p HDR video measured 59.94 fps. A separate silent 4K HDR loop using the fragment output stage measured 59.24 fps over 509 frames with six missed refreshes. Neither short test guarantees sustained 4K60 in Cobalt. Busy scenes and menus can still slow playback and cause an automatic return to Cobalt.
+On the Shield TV Pro, all 424 visible YUV frame checksums across two 4K recordings, one 1440p live capture and two synthetic stress clips matched the CPU reference. In a separate timed decoder test, a 32-bit client passed compressed VP9 packets to the signed 64-bit companion via shared memory. The harder 4K clip repeated for 1,800 frames at 60 Hz with a simulated audio clock and 25 ms of advance notice. All 1,800 RGB10A2 buffers met their target using the GPU completion fences. The test excludes YouTube, audio, SurfaceFlinger composition and HDMI.
+
+Visible playback was measured separately. One 509-frame sample of visible 1440p HDR video measured 59.94 fps. A separate silent 4K HDR loop using the fragment output stage measured 59.24 fps over 509 frames with six missed refreshes. Neither short test guarantees sustained 4K60 in Cobalt. Busy scenes and menus can still slow playback and cause an automatic return to Cobalt.
+
+The companion also exposes a signature-restricted clear VP9 decoder endpoint to the fork. A client can supply compressed samples with verified PQ metadata, an output surface and per-frame deadlines. The display worker can draw a frame in advance. Only a matching release queues the picture for presentation. A seek or discard retires the draw before reusing the buffer. The normal host build uses the video-only follower. Registering a candidate codec alone does not guarantee that YouTube selects that stream.
 
 ## Earlier GPU experiments
 

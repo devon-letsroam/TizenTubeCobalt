@@ -1,6 +1,7 @@
 package dev.cobalt.coat;
 
 import android.content.ContentProviderClient;
+import android.content.SharedPreferences;
 import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Bundle;
@@ -16,6 +17,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import org.chromium.content_public.browser.WebContents;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -25,6 +29,9 @@ public final class ShieldHdr {
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private final CobaltActivity host;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final SharedPreferences range;
+    private boolean preferHdr;
+    private volatile String qualityMenu;
     private boolean active;
     private int epoch;
     private String video = "";
@@ -60,20 +67,62 @@ public final class ShieldHdr {
             if (!active) return;
             WebContents page = host.getActiveWebContents();
             final int seq = epoch;
-            if (page != null) page.evaluateJavaScript(STATE, value -> {
-                if (active && seq == epoch) update(value);
-            });
+            if (page != null) {
+                String state = STATE + "(" + preferHdr + "," + hasHdrPicture()
+                        + "," + (qualityMenu != null) + ")";
+                page.evaluateJavaScript(state, value -> {
+                    if (!active || value == null) return;
+                    if ("\"install\"".equals(value)) {
+                        String script = qualityMenu;
+                        if (script != null && page == host.getActiveWebContents()) {
+                            page.evaluateJavaScript(script, null);
+                            tickSoon(0);
+                        }
+                        return;
+                    }
+                    if ("\"HDR\"".equals(value) || "\"SDR\"".equals(value)) {
+                        chooseRange("\"HDR\"".equals(value));
+                    } else if (seq == epoch) update(value);
+                });
+            }
             long now = SystemClock.uptimeMillis();
             boolean starting = !showing && (opened || (pending != null && now - probeAt < 5000));
             ui.postDelayed(this, starting ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
         }
     };
-    public ShieldHdr(CobaltActivity host) { this.host = host; }
+    public ShieldHdr(CobaltActivity host) {
+        this.host = host;
+        range = host.getSharedPreferences("shield-video", 0);
+        preferHdr = range.getBoolean("prefer-hdr", true);
+        WORKER.execute(() -> {
+            try (InputStream input = host.getAssets().open("shield-range.js")) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] block = new byte[4096];
+                for (int n; (n = input.read(block)) != -1;) bytes.write(block, 0, n);
+                qualityMenu = bytes.toString(StandardCharsets.UTF_8.name());
+            } catch (java.io.IOException ignored) {
+                // A host built without the optional menu still plays video.
+            }
+        });
+    }
+    private boolean hasHdrPicture() { return showing && !label.isEmpty(); }
+    private void chooseRange(boolean hdr) {
+        // Selecting HDR again after an earlier fallback retries this video.
+        if (hdr == preferHdr && (!hdr || hasHdrPicture() || pending != null || opened)) return;
+        preferHdr = hdr;
+        range.edit().putBoolean("prefer-hdr", hdr).apply();
+        clear();
+        video = "";
+        fastUntil = SystemClock.uptimeMillis() + 3500;
+        tickSoon(0);
+        Log.i("ShieldHDR", "Preferred range " + (hdr ? "HDR" : "SDR"));
+    }
     public void resume() {
         if (active) return; // A translucent settings panel only took focus.
         active = true;
         fastUntil = SystemClock.uptimeMillis() + 3500;
         tickSoon(150);
+        if (!preferHdr) return;
         // Warm the GPU while YouTube loads. The provider does no network
         // work and allocates no pictures until a compatible video is found.
         WORKER.execute(() -> {
@@ -103,7 +152,7 @@ public final class ShieldHdr {
                 boolean select = event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER ||
                         event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
                 openAfter = recentInput + (select ? 75 : 350);
-                if (select && !showing && event.getAction() == KeyEvent.ACTION_UP) {
+                if (select && event.getAction() == KeyEvent.ACTION_UP) {
                     fastUntil = recentInput + 3500;
                     tickSoon(40);
                 }
@@ -116,13 +165,19 @@ public final class ShieldHdr {
     }
 
     private static final String STATE =
-        "(()=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
+        "((prefer,hdr,install)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
+        "let action='';try{action=window.__shieldRange?.sync(prefer,v&&v.readyState>=2?hdr:null)||''}catch(_){}"+
+        "if(action==='HDR'||action==='SDR')return action;"+
+        "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
+        "window.__shieldRangeTried=true;return 'install'}"+
+        "if(!prefer)return '';"+
         "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
         "if(!id||!v||v.ended||p?.classList.contains('ad-showing'))return '';"+
         "return [id,Math.max(0,Math.round(v.currentTime*1000)),+(!v.paused&&v.readyState>=2),"+
-        "Math.round(v.playbackRate*1000)].join(':')})()";
+        "Math.round(v.playbackRate*1000)].join(':')})";
 
     private void update(String value) {
+        if (!preferHdr) return;
         if (value == null || !value.matches("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[01]:[0-9]{1,5}\"")) {
             if (!video.isEmpty()) { clear(); video = ""; }
             return;
@@ -136,13 +191,14 @@ public final class ShieldHdr {
             video = parts[0];
             session = Long.toHexString(System.nanoTime());
             probeAt = SystemClock.uptimeMillis();
-            request("hdr", new Bundle());
+            request("hdr", playing && SystemClock.uptimeMillis() >= openAfter ? clock(parts) : new Bundle());
         }
         // Only a new decoder waits for the remote to settle. An active one keeps
         // following the player's clock through menu navigation, pauses and seeks.
         if (!opened) {
             if (!playing || pending == null || SystemClock.uptimeMillis() < openAfter) return;
             if (layer == null) {
+                if (pending.getBoolean("prime")) request("prime", clock(parts));
                 createLayer(pending.getInt("width"), pending.getInt("height"));
                 return;
             }
@@ -156,13 +212,18 @@ public final class ShieldHdr {
             pending = null;
             opened = true;
         }
+        Bundle args = clock(parts);
+        args.putBoolean("menu", !host.hasWindowFocus() || SystemClock.uptimeMillis() - recentInput < 6500);
+        request("sync", args);
+    }
+
+    private Bundle clock(String[] parts) {
         Bundle args = new Bundle();
         args.putLong("sample", SystemClock.elapsedRealtime());
         args.putLong("ms", Long.parseLong(parts[1]));
-        args.putBoolean("playing", playing);
-        args.putBoolean("menu", !host.hasWindowFocus() || SystemClock.uptimeMillis() - recentInput < 6500);
+        args.putBoolean("playing", "1".equals(parts[2]));
         args.putFloat("speed", Integer.parseInt(parts[3]) / 1000f);
-        request("sync", args);
+        return args;
     }
 
     private void request(String method, Bundle data) {

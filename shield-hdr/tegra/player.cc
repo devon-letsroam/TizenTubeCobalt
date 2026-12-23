@@ -44,7 +44,7 @@ struct Decoder {
         codec->opaque=gpu.get();
         codec->thread_count=std::clamp(threads,2,4);
         codec->thread_type=FF_THREAD_SLICE;
-        codec->max_pixels=int64_t(w)*((h+63)&~63);
+        codec->max_pixels=int64_t((w+63)&~63)*((h+63)&~63);
         codec->err_recognition=AV_EF_EXPLODE;
         if (result(avcodec_open2(codec,vp9,nullptr))!=ok ||
             codec->active_thread_type!=FF_THREAD_SLICE) return false;
@@ -147,9 +147,8 @@ JNIEXPORT jint ENTRY(nReceiveHeld)(JNIEnv* env,jclass,jlong p,jintArray meta,
     return ok;
 }
 
-JNIEXPORT jint ENTRY(nPresent)(JNIEnv* env,jclass,jlong p,jobject surface,jfloat fps,jfloatArray meta) {
-    if (!p||!surface||!std::isfinite(fps)) return false;
-    auto *held=reinterpret_cast<Picture *>(p);
+static jint display(JNIEnv* env,void *gpu,int index,jobject surface,jfloat fps,jfloatArray meta,jlong deadlineNs,bool stageOnly=false) {
+    if (!gpu||!surface||!std::isfinite(fps)) return false;
     float md[12];
     if (meta) {
         if (env->GetArrayLength(meta)!=12) return false;
@@ -160,12 +159,44 @@ JNIEXPORT jint ENTRY(nPresent)(JNIEnv* env,jclass,jlong p,jobject surface,jfloat
     if (!win) return false;
     int success=0;
     try {
-        success=gpu_present(held->gpu.get(),held->index,win,fps,meta?md:nullptr);
+        if (index<0) success=gpu_open_output(gpu,win,fps,meta?md:nullptr);
+        else if (stageOnly) success=gpu_stage(gpu,index,win,fps,meta?md:nullptr);
+        else success=gpu_present(gpu,index,win,fps,meta?md:nullptr,deadlineNs>0?uint64_t(deadlineNs):0);
     } catch(const std::exception& e) {
         LOG(ERROR,"Tegra PQ presentation %s",e.what());
     }
     ANativeWindow_release(win);
     return success;
+}
+
+JNIEXPORT jint ENTRY(nOpenOutput)(JNIEnv* env,jclass,jlong ctx,jobject surface,jfloat fps,jfloatArray meta) {
+    return ctx ? display(env,get(ctx).gpu.get(),-1,surface,fps,meta,0) : 0;
+}
+
+JNIEXPORT jint ENTRY(nStage)(JNIEnv* env,jclass,jlong p,jobject surface,jfloat fps,jfloatArray meta) {
+    auto *held=reinterpret_cast<Picture *>(p);
+    return held ? display(env,held->gpu.get(),held->index,surface,fps,meta,0,true) : 0;
+}
+
+JNIEXPORT jint ENTRY(nFinish)(JNIEnv*,jclass,jlong p,jlong deadlineNs) {
+    auto *held=reinterpret_cast<Picture *>(p);
+    if (!held) return 0;
+    try {
+        return gpu_finish(held->gpu.get(),held->index,deadlineNs);
+    } catch(const std::exception& e) {
+        LOG(ERROR,"Tegra PQ completion %s",e.what());
+        return 0;
+    }
+}
+
+JNIEXPORT jint ENTRY(nPresentAt)(JNIEnv* env,jclass,jlong p,jobject surface,jfloat fps,jfloatArray meta,
+                                jlong deadlineNs) {
+    auto *held=reinterpret_cast<Picture *>(p);
+    return held ? display(env,held->gpu.get(),held->index,surface,fps,meta,deadlineNs) : 0;
+}
+
+JNIEXPORT jint ENTRY(nPresent)(JNIEnv* env,jclass cls,jlong p,jobject surface,jfloat fps,jfloatArray meta) {
+    return Java_app_hdrtube_decoder_TegraVp9_nPresentAt(env,cls,p,surface,fps,meta,0);
 }
 
 JNIEXPORT void ENTRY(nReleaseHeld)(JNIEnv*,jclass,jlong p) {

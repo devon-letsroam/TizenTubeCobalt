@@ -103,7 +103,7 @@ def main():
     os.chdir(stage)
     os.environ["PATH"] = ("/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin:"
                           + str(Path.home()/"Library/Android/sdk/build-tools/36.0.0") + ":" + os.environ["PATH"])
-    for name in ("bridge.sh", "build.sh", "hook.smali", "apktool.jar"):
+    for name in ("bridge.sh", "build.sh", "hook.smali", "apktool.jar", "qualityTabs.js"):
         shutil.copy2(ROOT/name, name)
     require(sha("apktool.jar") == APKTOOL, "expected Apktool 3.0.3")
     Path("bridge").mkdir()
@@ -113,6 +113,7 @@ def main():
     subprocess.run(["java", "-jar", "apktool.jar", "d", "-p", "frameworks", "cobalt.apk", "-o", "src"], check=True)
     version = manifest(tag)
     hook()
+    require(not Path("src/assets/shield-range.js").exists(), "existing range menu asset")
     subprocess.run(["./bridge.sh"], check=True)
     apk = "TizenTube-HDR.apk"
     subprocess.run(["zipalign", "-c", "-P", "16", "4", apk], check=True)
@@ -121,6 +122,7 @@ def main():
     require(f"package: name='{ID}.hdr' versionCode='{version}'" in info and "application-debuggable" not in info
             and "application-label:'TizenTube HDR'" in info and PROBE in info and "native-code: 'armeabi-v7a'" in info, "output manifest")
     with zipfile.ZipFile(apk) as z:
+        require(z.read("assets/shield-range.js") == Path("qualityTabs.js").read_bytes(), "missing quality menu")
         require(z.read("classes4.dex") == Path("compiled/classes.dex").read_bytes()
                 and b"Ldev/cobalt/coat/ShieldHdr;" in z.read("classes2.dex"), "missing bridge")
     print("Verified for review", tag, stage/apk, sha(apk))

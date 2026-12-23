@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #version 450
-// One block per workgroup. Reconstruct all three planes from the previous
-// pictures without mapping a decoded frame back into the CPU address space.
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Cover a full tile and its eight-row vertical halo. Four adjacent
+// lanes share horizontal taps. The smaller tiles stay in registers.
 #ifndef TILE
 #define TILE 16
 #endif
-#define LANES (TILE*TILE/4)
+#if TILE == 16
+#define LANES (TILE*(TILE+8)/4)
+#else
+#define LANES 32
+#endif
 #define PITCH (TILE+8)
 layout(local_size_x = LANES) in;
 layout(std430, binding=0) readonly buffer Input { uint data[]; };
 layout(std430,binding=0) readonly buffer Blocks { uvec4 block[]; };
+// Every lane in a warp normally reads the same two weight vectors.
+layout(std140,binding=7) uniform FilterWeights { vec4 taps[128]; };
 layout(binding=1, r16ui) writeonly uniform uimage2D dstFrame;
 layout(binding=2) uniform usampler2D ref0;
 layout(binding=3) uniform usampler2D ref1;
@@ -20,15 +27,15 @@ layout(push_constant) uniform Params {
 
 #define W (TILE/2)
 #define SW (PITCH/2)
-shared vec4 src[SW*SW];
+#if TILE == 16
 shared vec4 tmp[W*SW];
+#endif
 
 ivec4 gatherAt(int index, vec2 p) {
     if (index == 0) return ivec4(textureGather(ref0,p));
     if (index == 1) return ivec4(textureGather(ref1,p));
     return ivec4(textureGather(ref2,p));
 }
-
 
 // 2x2 quad order TL TR BL BR. Clamp to this plane at every boundary.
 ivec4 quad(int index, ivec2 pos, ivec2 low, ivec2 high, vec2 invSize, bool inside) {
@@ -41,25 +48,45 @@ ivec4 quad(int index, ivec2 pos, ivec2 low, ivec2 high, vec2 invSize, bool insid
     return q;
 }
 vec4 filter8(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h, int k) {
-    vec4 w0=vec4(ivec4(block[k/4]));
-    vec4 w1=vec4(ivec4(block[k/4+1]));
+    vec4 w0=taps[k/4];
+    vec4 w1=taps[k/4+1];
     vec4 sum=(a*w0.x+b*w0.y+c*w0.z+d*w0.w)+(e*w1.x+f*w1.y+g*w1.z+h*w1.w);
-    return floor(clamp((sum+64.0)*(1.0/128.0), 0.0, 1023.0));
+    // Final conversion to integer pixels truncates. Only the horizontal
+    // intermediate needs an explicit floor before the vertical stage.
+    return clamp(sum+0.5, 0.0, 1023.0);
 }
-vec4 across(int i, int k) {
-    int j=(i/W)*SW+i%W;
-    vec4 a=src[j],b=src[j+1],c=src[j+2],d=src[j+3],e=src[j+4];
+vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, vec2 invSize, bool inside) {
+    uint lane=gl_SubgroupInvocationID;
+#if TILE==4
+    vec4 c=quad(index,p+ivec2(4,0),low,high,invSize,inside);
+    vec4 b=subgroupShuffleXor((lane&1u)==0?c:a,1u);
+    vec4 d=subgroupShuffleXor((lane&1u)==0?e:c,1u);
+#else
+    uint x=lane&3u, base=lane&~3u;
+    vec4 b=subgroupShuffle(x<1u?e:a,base|((lane+1u)&3u));
+    vec4 c=subgroupShuffleXor(x<2u?e:a,2u);
+    vec4 d=subgroupShuffle(x<3u?e:a,base|((lane+3u)&3u));
+#endif
     return filter8(a,vec4(a.y,b.x,a.w,b.z),b,vec4(b.y,c.x,b.w,c.z),
                    c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k);
 }
-vec4 down(int j, int k) {
-    vec4 a=tmp[j],b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
+vec4 down(vec4 a, int j, int k) {
+#if TILE == 16
+    vec4 b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
+#else
+    // For each retained output, j..j+4*W are in this same job.
+    // The helper lanes also participate and discard their result.
+    uint lane=gl_SubgroupInvocationID;
+    vec4 b=subgroupShuffle(a,(lane+W)&31u);
+    vec4 c=subgroupShuffle(a,(lane+2u*W)&31u);
+    vec4 d=subgroupShuffle(a,(lane+3u*W)&31u);
+    vec4 e=subgroupShuffleXor(a,4u*W);
+#endif
     return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
                    c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k);
 }
 
-ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high, bool uv) {
-    int lane = int(gl_LocalInvocationIndex);
+ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high, bool uv, int lane) {
     ivec2 stepXY=2*ivec2(lane%W,lane/W);
     ivec2 motion=ivec2(int(mv<<16)>>16,int(mv)>>16)*(uv?1:2);
     ivec2 phase=motion&ivec2(15);
@@ -69,30 +96,34 @@ ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high,
     ivec2 size=TILE+8*radius;
     bool inside=all(greaterThanEqual(start,low)) && all(lessThanEqual(start+size-1,high));
     vec2 invSize=1.0 / vec2(width,height*3/2);
-    if (phase==ivec2(0)) return quad(index,origin+stepXY,low,high,invSize,inside);
-    int cx=(kernel*16+phase.x)*8, cy=(kernel*16+phase.y)*8;
-
+    if (phase.y==0 && lane>=W*W) return ivec4(0);
+    ivec2 p=start+stepXY;
+    vec4 a=quad(index,p,low,high,invSize,inside);
     if (phase.x!=0) {
-        for (int i=lane; i<SW*(size.y/2); i+=LANES) {
-            ivec2 p=start+2*ivec2(i%SW,i/SW);
-            src[i]=quad(index,p,low,high,invSize,inside);
-        }
-        barrier();
-        if (phase.y==0) return ivec4(across(lane,cx));
-        for (int i=lane; i<W*SW; i+=LANES) tmp[i]=across(i,cx);
-    } else {
-        for (int i=lane; i<W*SW; i+=LANES) {
-            ivec2 p=start+2*ivec2(i%W,i/W);
-            tmp[i]=quad(index,p,low,high,invSize,inside);
-        }
+        vec4 e=quad(index,p+ivec2(8,0),low,high,invSize,inside);
+        a=across(a,e,(kernel*16+phase.x)*8,index,p,low,high,invSize,inside);
     }
+    if (phase.y==0) return ivec4(a);
+    a=floor(a);
+#if TILE==16
+    tmp[lane]=a;
     barrier();
-    return ivec4(down(lane,cy));
+    if (lane>=W*W) return ivec4(0);
+#endif
+    return ivec4(down(a,lane,(kernel*16+phase.y)*8));
 }
 
 void main() {
-    int i = first + 4*int(gl_WorkGroupID.x);
-    int lane = int(gl_LocalInvocationIndex);
+    int job=int(gl_WorkGroupID.x);
+    int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
+#if TILE==4
+    // Two 4x4 jobs per warp. Each half has four output lanes and
+    // eight helper lanes covering the extra four two-row inputs.
+    job=2*job+(lane>>4);
+    lane&=15;
+    if (job>=count || lane>=12) return;
+#endif
+    int i=first+4*job;
     uvec4 cmd=block[i/4];
     uint a=cmd.x,r=cmd.w;
     ivec2 pos = ivec2(a&4095u, (a>>12)&4095u);
@@ -101,15 +132,18 @@ void main() {
     bool uv = pos.y>=height;
     ivec2 extent = ivec2(width,height)/(uv?2:1);
     ivec2 low = uv ? ivec2(pos.x>=extent.x?extent.x:0,height) : ivec2(0);
-    ivec2 high = low + extent - 1;
-    ivec4 value = predict(refA,cmd.y,kernel,pos,low,high,uv);
+    // The right edge may be rounded up in the stored picture only.
+    ivec2 high = low + ivec2(p0,height)/(uv?2:1) - 1;
+    ivec4 value = predict(refA,cmd.y,kernel,pos,low,high,uv,lane);
     if (refB!=3) {
+#if TILE==16
         barrier();
-        ivec4 other = predict(refB,cmd.z,kernel,pos,low,high,uv);
+#endif
+        ivec4 other = predict(refB,cmd.z,kernel,pos,low,high,uv,lane);
         value = (value + other + 1)>>1;
     }
 
-
+    if (lane>=W*W) return;
     ivec2 delta=2*ivec2(lane%W,lane/W);
     if (r!=0) {
         int stride=int((r>>24)&127u), n=int(r&0xffffffu);
@@ -127,8 +161,21 @@ void main() {
         }
     }
     uvec4 v=uvec4(clamp(value,0,1023));
+#if TILE>=16
+    // Exchange the odd and even columns of neighboring half-rows. Each
+    // store now covers contiguous pixels instead of alternate columns.
+    bool right=(lane&(W/2))!=0;
+    uvec2 hx=subgroupShuffleXor(right?v.xz:v.yw,W/2);
+    v=right?uvec4(hx.x,v.y,hx.y,v.w):uvec4(v.x,hx.x,v.z,hx.y);
+    ivec2 outPos=pos+ivec2((delta.x&(W-1))+int(right),delta.y);
+    imageStore(dstFrame,outPos,uvec4(v.x));
+    imageStore(dstFrame,outPos+ivec2(W,0),uvec4(v.y));
+    imageStore(dstFrame,outPos+ivec2(0,1),uvec4(v.z));
+    imageStore(dstFrame,outPos+ivec2(W,1),uvec4(v.w));
+#else
     imageStore(dstFrame,pos+delta,uvec4(v.x));
     imageStore(dstFrame,pos+delta+ivec2(1,0),uvec4(v.y));
     imageStore(dstFrame,pos+delta+ivec2(0,1),uvec4(v.z));
     imageStore(dstFrame,pos+delta+1,uvec4(v.w));
+#endif
 }

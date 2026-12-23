@@ -20,7 +20,7 @@ inline void require(bool ok, const char* reason) {
 
 inline uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
 
-inline Packets readClip(const char* path, int& w, int& h) {
+inline Packets readClip(const char* path, int& w, int& h, bool allowStartupSizes = false) {
   FILE* file = fopen(path, "rb");
   require(file, "open clip");
   uint8_t head[32];
@@ -29,7 +29,11 @@ inline Packets readClip(const char* path, int& w, int& h) {
           "expected a VP9 IVF v0 header with a timebase");
   w = head[12] + head[13] * 256;
   h = head[14] + head[15] * 256;
-  require((w == 3840 && h == 2160) || (w == 2560 && h == 1440), "expected 3840x2160 or 2560x1440");
+  const bool startup = (w == 1920 && h == 1080) || (w == 1280 && h == 720) ||
+                       (w == 854 && h == 480) || (w == 640 && h == 360) ||
+                       (w == 426 && h == 240) || (w == 256 && h == 144);
+  require((w == 3840 && h == 2160) || (w == 2560 && h == 1440) ||
+              (allowStartupSizes && startup), "unsupported IVF dimensions");
   const auto count = le32(head + 24);
   require(count > warmup && count <= 600, "expected 11 to 600 frames");
   Packets packets;

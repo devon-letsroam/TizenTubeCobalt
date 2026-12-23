@@ -132,7 +132,9 @@ void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool at
         int changed=0;
         if (cur!=0u) {
             a=pixels(at,stepXY);
-            b=pixels(at+4*stepXY,stepXY);
+            // 1080 and 360 lines leave a four-sample chroma tail.
+            // FFmpeg already limits this edge to the near four taps.
+            if (i+4<side) b=pixels(at+4*stepXY,stepXY);
         }
         if (outer) {
             if (!have) {
@@ -153,7 +155,7 @@ void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool at
         l=b;
     }
     if (pending>0) store4(at-8*stepXY,stepXY,lf);
-    if (pending==2) store4(at-4*stepXY,stepXY,l);
+    if (pending==2 && (side&4)==0) store4(at-4*stepXY,stepXY,l);
 }
 
 // Most VP9 edges in high resolution material are 16-wide, aligned to

@@ -1,0 +1,189 @@
+const { test } = require('node:test');
+const { strict: assert } = require('node:assert');
+const { readFileSync } = require('node:fs');
+const { runInNewContext } = require('node:vm');
+const script = readFileSync(process.env.SCRIPT || 'qualityTabs.js','utf8');
+
+function panel(command) {
+  return command.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer
+    .actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer;
+}
+function menu(id = 'playback-quality', header = 'Quality', action = 'setVideoQualityCommand') {
+  const items = ['Auto','2160p60','1440p60','1080p'].map((text, i) => ({ compactLinkRenderer: {
+    title: { runs: [{text}] }, serviceEndpoint: { commandExecutorCommand: {
+      commands: [ { [action]: { index: i } } ]
+    }}
+  }}));
+  const overlayPanelRenderer = {
+    header: { overlayPanelHeaderRenderer: { title: { simpleText: header } } },
+    content: { overlayPanelItemListRenderer: { items, selectedIndex: 1 } }
+  };
+  return { correlationId: 42, openPopupAction: { uniqueId: id, popup: {
+    overlaySectionRenderer: {overlay: {overlayTwoPanelRenderer:{actionPanel:{overlayPanelRenderer}}}}
+  }}};
+}
+
+// Model the stock popup's own navigation. There is deliberately no DOM available
+// to the plugin, so tests also fail if it depends on key or focus hijacking.
+function host() {
+  let time = 0, focus, rows, back = 0, last;
+  const owner = { resolveCommand(cmd, context, extra) {
+    assert.equal(this, owner);
+    last = { cmd, context, extra, count: arguments.length };
+    if (cmd?.openPopupAction?.popup?.overlaySectionRenderer) {
+      const data = panel(cmd);
+      focus = data.selectedIndex;
+      rows = data.items;
+    }
+    if (cmd?.signalAction?.signal === 'POPUP_BACK') back++;
+    return 712;
+  }};
+  owner.resolveCommand.isPatchedBySubtitleLocalization = true;
+  const window = { _yttv: { idle: {}, service: {instance: owner} } };
+  const scope = {window, performance: {now: () => time}};
+  const install = () => runInNewContext(script,scope);
+  install();
+  const sync = (...args) => window.__shieldRange.sync(...args);
+  const send = (...args) => owner.resolveCommand(...args);
+  return { window, owner, install, sync, send, advance:()=>time+=1250,
+    get rows(){return rows}, get last(){return last},get focus(){return focus},get back(){return back},
+    key(key){
+      if(key==='Back')return send({signalAction:{signal:'POPUP_BACK'}});
+      if(key==='Up')focus=Math.max(0,focus-1);
+      if(key==='Down')focus=Math.min(rows.length-1,focus+1);
+      if(key==='OK')return send(rows[focus].compactLinkRenderer.serviceEndpoint);
+    }
+  };
+}
+
+test('keeps native focus and every original endpoint, original cached menu remains unchanged',()=>{
+  const h=host(), stock=menu(), src=panel(stock);
+  Object.freeze(src.items);Object.freeze(src);
+  assert.equal(h.sync(true,false),'');
+  assert.equal(h.send(stock,17,'forward'),712);
+  assert.equal(h.last.count,3);assert.equal(h.last.context,17);assert.equal(h.last.extra,'forward');
+  assert.equal(h.last.cmd.correlationId,42);
+  assert.equal(src.items.length,4);assert.equal(src.selectedIndex,1);assert.equal(h.rows.length,6);
+  assert.equal(h.focus,3);assert.equal(h.rows[h.focus],src.items[1]);
+  src.items.forEach((row,i)=>assert.equal(row,h.rows[i+2]));
+  h.key('Down');h.key('OK');assert.equal(h.last.cmd,src.items[2].compactLinkRenderer.serviceEndpoint);
+  assert.equal(h.sync(true,false),'');
+  h.key('Back');assert.equal(h.back,1);assert.equal(h.sync(true,false),'');
+});
+
+test('native D-pad chooses only one mode and uses native popup back',()=>{
+  const h=host();h.sync(true,false);h.send(menu());
+  const [hdr,sdr]=h.rows.map(x=>x.compactLinkRenderer);
+  assert.equal(hdr.title.simpleText,'HDR');assert.equal(sdr.title.simpleText,'SDR');
+  assert.equal(hdr.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  assert.equal(sdr.secondaryIcon.iconType,'RADIO_BUTTON_UNCHECKED');
+  assert.equal(sdr.subtitle.simpleText,'Playing now');assert.notEqual(hdr.subtitle.simpleText,'Playing now');
+  h.key('Up');h.key('Up');assert.equal(h.focus,1);assert.equal(h.key('OK'),712);
+  assert.equal(h.back,1);assert.equal(h.sync(true,false),'SDR');assert.equal(h.sync(false,false),'');
+  h.send(menu());assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  h.key('Up');h.key('Up');h.key('Up');h.key('OK');assert.equal(h.back,2);
+  assert.equal(h.sync(false,false),'HDR');assert.equal(h.sync(true,true),'');
+  h.send(menu());assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+});
+
+test('no command interception on settings, captions, speeds, malformed or unrelated menus',()=>{
+  const h=host();h.sync(true,false);
+  const invalid=menu();panel(invalid).items={};
+  for(const command of [menu('playback-settings'),menu('tt-preferred-video-quality'),
+       menu('CLIENT_OVERLAY_TYPE_CAPTIONS_LANGUAGE'),menu('playback-speed'),menu('custom','Audio','selectAudioCommand'),
+       invalid,{},null,{openPopupAction:{uniqueId:'other'}},{signalAction:{signal:'POPUP_BACK',shieldRange:'last'}}]){
+    h.send(command);assert.equal(h.last.cmd,command);
+  }
+  assert.equal(h.sync(true,false),'');
+});
+
+test('localized quality via service action or ID, and English header fallback',()=>{
+  for(const spec of [['CLIENT_OVERLAY_TYPE_VIDEO_QUALITY','Qualität','unknown'],
+                     ['native','Qualité','selectVideoQualityCommand'],['native','Quality','unknown']]){
+    const h=host();h.sync(false,null);
+    const item=menu(...spec);delete panel(item).selectedIndex;
+    h.send(item);assert.equal(h.rows.length,6);assert.equal(h.focus,2);
+    assert.ok(!h.rows.slice(0,2).some(x=>x.compactLinkRenderer.subtitle.simpleText==='Playing now'));
+  }
+});
+
+test('late resolver and TizenTube rewrapping are idempotent and preserve wrapper properties',()=>{
+  const h=host(), orig=h.window._yttv;delete h.window._yttv;h.sync(true,false);
+  h.window._yttv={};h.sync(true,false);
+  h.window._yttv.service=orig.service;h.advance();h.sync(true,false);h.install();h.sync(true,false);
+  const a=h.owner.resolveCommand;
+  assert.equal(a.isPatchedBySubtitleLocalization,true);
+  h.owner.resolveCommand=function(...args){return a.apply(this,args)};
+  h.advance();h.sync(true,false);h.send(menu());assert.equal(h.rows.length,6);
+  h.send(h.last.cmd);assert.equal(h.rows.length,6);
+  h.key('Up');h.key('Up');h.key('OK');
+  assert.equal(h.sync(true,false),'SDR');assert.equal(h.sync(false,false),'');
+});
+
+function playback() {
+  const cmd=menu('playback-settings','Settings');
+  const data=panel(cmd);
+  data.items=['Quality','Captions','Speed'].map((title,i)=>({compactLinkRenderer:{
+    title:{simpleText:title},icon:{iconType:['VIDEO_QUALITY','CC','SPEEDOMETER'][i]},
+    serviceEndpoint:{stock:i}
+  }}));
+  return cmd;
+}
+function title(cmd) {
+  return cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer
+    .actionPanel.overlayPanelRenderer.header.overlayPanelHeaderRenderer;
+}
+test('settings opens a native range picker and Back discards without changing playback',()=>{
+  const h=host(),stock=playback(),old=panel(stock);
+  Object.freeze(old.items);Object.freeze(old);
+  h.sync(true,false);h.send(stock);
+  assert.equal(h.rows.length,4);
+  assert.equal(h.focus,2);assert.equal(h.rows[2],old.items[1]);assert.equal(h.rows[3],old.items[2]);
+  assert.equal(h.rows[1].compactLinkRenderer.title.simpleText,'HDR / SDR');
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'HDR preferred · Playing SDR');
+  assert.equal(old.items.length,3);
+  h.send(h.last.cmd);assert.equal(h.rows.length,4);
+  h.key('Up');h.key('OK');
+  assert.equal(h.rows.length,2);assert.equal(h.focus,0);
+  assert.equal(title(h.last.cmd).title.simpleText,'HDR / SDR');
+  assert.equal(title(h.last.cmd).subtitle.simpleText,'HDR preferred · Playing SDR');
+  const overlay=h.last.cmd.openPopupAction.popup.overlaySectionRenderer;
+  h.send(overlay.overlay.overlayTwoPanelRenderer.backButton.buttonRenderer.command);
+  h.send(overlay.dismissalCommand);
+  assert.equal(h.back,2);assert.equal(h.sync(true,false),'');
+});
+test('range picker refreshes cached state and uses stock Up, Down, OK and Back',()=>{
+  const h=host();h.sync(true,true);h.send(playback());
+  const picker=h.rows[1].compactLinkRenderer.serviceEndpoint;
+  h.send(picker);assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing HDR');
+  h.key('Down');h.key('OK');
+  assert.equal(h.back,1);assert.equal(h.sync(true,true),'SDR');
+  h.sync(false,false);h.send(picker);assert.equal(h.focus,1);
+  assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing SDR');
+  assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  h.key('Up');h.key('OK');assert.equal(h.sync(false,false),'HDR');
+  assert.equal(h.back,2);
+});
+test('keep existing headers, support translated settings and do not touch unknown settings',()=>{
+  const h=host();h.sync(true,null);
+  const quality=menu(),orig=title(quality);
+  orig.subtitle={simpleText:'Original'};h.send(quality);
+  assert.equal(title(h.last.cmd),orig);assert.equal(h.rows.length,6);
+  const settings=playback();
+  const link=panel(settings).items[0].compactLinkRenderer;
+  link.title.simpleText='Calidad';link.icon.iconType='ALT_QUALITY';
+  h.send(settings);assert.equal(h.focus,1);
+  assert.equal(h.rows[3].compactLinkRenderer.subtitle.simpleText,'HDR preferred');
+  panel(settings).items.pop();h.send(settings);assert.equal(h.last.cmd,settings);
+});
+test('Quality shows output separately and preserves rich headers untouched',()=>{
+  const h=host();h.sync(true,false);
+  const orig=menu();h.send(orig);
+  assert.equal(title(h.last.cmd).subtitle.simpleText,'HDR preferred · Playing SDR');
+  assert.equal(title(orig).subtitle,undefined);
+  for(const extra of [{style:'CUSTOM'},{tabs:[]},{buttons:[]},{image:{}}]){
+    const stock=menu();Object.assign(title(stock),extra);h.send(stock);
+    assert.equal(title(h.last.cmd),title(stock));
+    assert.equal(h.rows.length,6);
+  }
+});

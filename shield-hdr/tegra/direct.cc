@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cassert>
+#include <ctime>
 
 namespace {
 constexpr VkPipelineStageFlags colorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -161,8 +162,12 @@ VkResult DirectPQ::open(VkInstance inst, VkPhysicalDevice gpu, VkDevice dev, VkQ
 
 VkResult DirectPQ::begin(VkCommandBuffer cmd, uint32_t slot) {
     if (!chain || acquired || slot>=available.size()) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r=vkAcquireNextImageKHR(device,chain,100000000ull,available[slot],VK_NULL_HANDLE,&index);
-    if (r!=VK_SUCCESS && r!=VK_SUBOPTIMAL_KHR) return r;
+    needsAcquireWait=!retained;
+    if (!retained) {
+        VkResult r=vkAcquireNextImageKHR(device,chain,100000000ull,available[slot],VK_NULL_HANDLE,&index);
+        if (r!=VK_SUCCESS && r!=VK_SUBOPTIMAL_KHR) return r;
+    }
+    retained=false;
     activeSlot=slot;
     acquired=true;
     // Full overwrite. Chain the first transition to the acquire semaphore.
@@ -196,15 +201,54 @@ void DirectPQ::end(VkCommandBuffer cmd, VkBuffer testCopy) {
 
 void DirectPQ::sync(VkSubmitInfo& submit) {
     assert(acquired && !submit.waitSemaphoreCount && !submit.signalSemaphoreCount);
-    submit.waitSemaphoreCount=submit.signalSemaphoreCount=1;
-    submit.pWaitSemaphores=&available[activeSlot];
-    submit.pWaitDstStageMask=&waitAt;
+    if (needsAcquireWait) {
+        submit.waitSemaphoreCount=1;
+        submit.pWaitSemaphores=&available[activeSlot];
+        submit.pWaitDstStageMask=&waitAt;
+    }
+    submit.signalSemaphoreCount=1;
     submit.pSignalSemaphores=&images[index].done;
 }
 
-VkResult DirectPQ::present() {
+VkResult DirectPQ::discard(VkFence draw) {
+    if (!acquired || !chain || !draw) return VK_ERROR_INITIALIZATION_FAILED;
+    // There will be no queuePresent wait on this image. A wait-only submit
+    // followed by re-signalling the same binary semaphore can stall Tegra's
+    // Android sync fence. Retire only this draw and give the retained image
+    // a fresh semaphore before its next complete overwrite.
+    VkResult result=vkWaitForFences(device,1,&draw,VK_TRUE,350000000ull);
+    if (result!=VK_SUCCESS) return result;
+    VkSemaphore next{};
+    VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    result=vkCreateSemaphore(device,&sem,nullptr,&next);
+    if (result!=VK_SUCCESS) return result;
+    vkDestroySemaphore(device,images[index].done,nullptr);
+    images[index].done=next;
+    acquired=false;
+    retained=true;
+    return VK_SUCCESS;
+}
+
+VkResult DirectPQ::present(uint64_t deadlineNs) {
     assert(acquired);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    // Cobalt releases a frame up to 50 ms ahead of the audio clock.
+    // Pass its monotonic Android timestamp to the compositor. Never queue
+    // a bad timestamp far into the future and block the rest of the video.
+    VkPresentTimeGOOGLE time{};
+    VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+    if (deadlineNs) {
+        timespec ts{};
+        if (clock_gettime(CLOCK_MONOTONIC,&ts)==0) {
+            const uint64_t now=uint64_t(ts.tv_sec)*1000000000ull+ts.tv_nsec;
+            if (deadlineNs>now && deadlineNs-now<=100000000ull) {
+                time={++presentId,deadlineNs};
+                times.swapchainCount=1;
+                times.pTimes=&time;
+                pi.pNext=&times;
+            }
+        }
+    }
     pi.waitSemaphoreCount=pi.swapchainCount=1;
     pi.pWaitSemaphores=&images[index].done;
     pi.pSwapchains=&chain;
@@ -231,5 +275,5 @@ void DirectPQ::close() {
     chain={};
     surface={};
     device={};
-    acquired=false;
+    acquired=retained=needsAcquireWait=false;
 }

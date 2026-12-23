@@ -65,6 +65,11 @@ public:
                 return result;
             }
         }
+        const VkSpecializationMapEntry crop{0,0,sizeof(w)};
+        const VkSpecializationInfo visible{1,&crop,sizeof(w),&w};
+        // Tiny previews and non-block-aligned widths get exact chroma
+        // interpolation. Other pipelines compile without this branch.
+        if ((w&7u) || w<640u) stages[1].pSpecializationInfo=&visible;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;

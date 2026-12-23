@@ -34,7 +34,10 @@ public:
     // Adds acquire + release semaphores to the translator's queue submission.
     // Only call present() after submission succeeds. Do not use for hidden frames.
     void sync(VkSubmitInfo& submit);
-    VkResult present();
+    VkResult present(uint64_t deadlineNs=0);
+    // Discard a rendered picture while keeping the acquired image for a
+    // complete overwrite. Pass the fence associated with that specific draw.
+    VkResult discard(VkFence draw);
     void close(); // Before vkDestroyDevice/vkDestroyInstance, never per frame.
 
 private:
@@ -50,8 +53,8 @@ private:
     VkSurfaceKHR surface{};
     VkSwapchainKHR chain{};
     VkExtent2D extent{};
-    uint32_t index{}, activeSlot{};
-    bool acquired{};
+    uint32_t index{}, activeSlot{}, presentId{};
+    bool acquired{}, retained{}, needsAcquireWait{};
     std::vector<Image> images;
     std::vector<VkSemaphore> available;
     VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
