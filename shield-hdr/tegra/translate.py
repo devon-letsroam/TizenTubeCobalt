@@ -12,6 +12,22 @@ def replace(text, old, new):
     return text.replace(old, new)
 
 
+def lazy_planes(codec, text):
+    # Reuse the pinned allocator's actual plane sizes, padding and lifetime.
+    # Only the private Vulkan decoder takes this path. Preserve user callbacks
+    # and leave the reference decoder and normal FFmpeg build unchanged.
+    pool = (codec / 'get_buffer.c').read_text()
+    pool = replace(pool, 'int avcodec_default_get_buffer2(', 'static int tr_get_buffer2(')
+    start = pool.index('case AVMEDIA_TYPE_VIDEO: {')
+    end = pool.index('case AVMEDIA_TYPE_AUDIO: {', start)
+    video = replace(pool[start:end], 'av_buffer_allocz);', 'tr_zero_plane);')
+    pool = '#include "plane_pool.h"\n' + pool[:start] + video + pool[end:]
+    init = 'static av_cold int vp9_decode_init(AVCodecContext *avctx)\n{'
+    return replace(text, init, pool + '\n' + init + """
+    if (avctx->opaque && avctx->get_buffer2 == avcodec_default_get_buffer2)
+        avctx->get_buffer2 = tr_get_buffer2;""")
+
+
 def frame_source(text):
     # The GPU owns reconstructed pictures. FFmpeg still maintains metadata,
     # reference slots, tile entropy contexts and the per-superblock masks.
@@ -81,7 +97,7 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
     // chroma strip still contains a full four-sample transform.
     if (!avctx->opaque || avctx->active_thread_type != FF_THREAD_SLICE ||
         f->format != AV_PIX_FMT_YUV420P10LE || (f->width & 1) || (f->height & 7) ||
-        f->width > 4096 || f->height > 2730) {
+        f->width > 4096 || f->height > 3840 || f->width * f->height > 3840 * 2160) {
         ret = AVERROR(EINVAL);
         goto fail;
     }
@@ -358,6 +374,42 @@ def single_reference(block):
     return block
 
 
+def key_modes(block):
+    # A parallel keyframe has neither motion syntax nor inter references.
+    # Keep its fixed intra tree separate from the hot inter parser.
+    tree = """static av_always_inline int tr_intra_mode(VPXRangeCoder *c, const uint8_t *p)
+{
+    if (!vpx_rac_get_prob_branchy(c, p[0])) return DC_PRED;
+    if (!vpx_rac_get_prob_branchy(c, p[1])) return TM_VP8_PRED;
+    if (!vpx_rac_get_prob_branchy(c, p[2])) return VERT_PRED;
+    if (!vpx_rac_get_prob_branchy(c, p[3])) {
+        if (!vpx_rac_get_prob_branchy(c, p[4])) return HOR_PRED;
+        return vpx_rac_get_prob(c, p[5]) ? VERT_RIGHT_PRED : DIAG_DOWN_RIGHT_PRED;
+    }
+    if (!vpx_rac_get_prob_branchy(c, p[6])) return DIAG_DOWN_LEFT_PRED;
+    if (!vpx_rac_get_prob_branchy(c, p[7])) return VERT_LEFT_PRED;
+    return vpx_rac_get_prob(c, p[8]) ? HOR_UP_PRED : HOR_DOWN_PRED;
+}
+
+"""
+    first = block.index('static void tr_mode(VP9TileData *td)')
+    last = block.index('\n}', first) + 2
+    key = block[first:last].replace('static void tr_mode(', 'static av_noinline void tr_key(')
+    key = key.replace('s->s.h.keyframe || s->s.h.intraonly', '1')
+    key = key.replace('!s->s.h.keyframe && !s->s.h.intraonly', '0')
+    key = key.replace('s->s.h.segmentation.enabled', '0')
+    key = re.sub(r'vp89_rac_get_tree\(td->c, ff_vp9_intramode_tree,\s*',
+                 'tr_intra_mode(td->c, ', key)
+    key = key.replace('(td->c,', '(&reader,')
+    key = replace(key, '    const VP9Context *s = td->s;', """    VPXRangeCoder reader = *td->c;
+    const VP9Context *s = td->s;""")
+    key = key[:-1] + '    *td->c = reader;\n}'
+    block = block[:first] + tree + key + '\n\n' + block[first:]
+    return replace(block, '        else tr_mode(td);', """        else if ((s->s.h.keyframe || s->s.h.intraonly) && !s->s.h.segmentation.enabled)
+            tr_key(td);
+        else tr_mode(td);""")
+
+
 if __name__ == '__main__':
     if len(sys.argv) != 2:
         raise SystemExit('usage: translate.py PATH_TO_FFMPEG')
@@ -369,5 +421,6 @@ if __name__ == '__main__':
     block = motion_contexts(block)
     frame, block = fixed_trees(frame, block)
     block = single_reference(block)
-    Path('translate_frame.c').write_text(frame)
+    block = key_modes(block)
+    Path('translate_frame.c').write_text(lazy_planes(codec, frame))
     Path('translate_block.c').write_text(block)

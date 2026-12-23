@@ -29,7 +29,10 @@ inline Packets readClip(const char* path, int& w, int& h, bool allowStartupSizes
           "expected a VP9 IVF v0 header with a timebase");
   w = head[12] + head[13] * 256;
   h = head[14] + head[15] * 256;
-  const bool startup = (w == 1920 && h == 1080) || (w == 1280 && h == 720) ||
+  const bool startup = (w == 2160 && h == 3840) || (w == 1440 && h == 2560) ||
+                       (w == 1080 && h == 1920) || (w == 720 && h == 1280) ||
+                       (w == h && (h == 2160 || h == 1440 || h == 1080 || h == 720)) ||
+                       (w == 1920 && h == 1080) || (w == 1280 && h == 720) ||
                        (w == 854 && h == 480) || (w == 640 && h == 360) ||
                        (w == 426 && h == 240) || (w == 256 && h == 144);
   require((w == 3840 && h == 2160) || (w == 2560 && h == 1440) ||

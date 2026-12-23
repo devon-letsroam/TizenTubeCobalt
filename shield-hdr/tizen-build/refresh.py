@@ -83,10 +83,19 @@ def hook():
             and all(f".method protected {m}()V" in host for m in ("onStop", "onResume"))
             and not any(" dispatchKeyEvent(" in line for line in host), "Cobalt activity methods")
     for name, method in [
+        ("WebContents", "getLastCommittedUrl()Lorg/chromium/url/GURL;"),
         ("WebContents", "evaluateJavaScript(Ljava/lang/String;Lorg/chromium/content_public/browser/JavaScriptCallback;)V"),
         ("JavaScriptCallback", "handleJavaScriptResult(Ljava/lang/String;)V")]:
         lines = (browser/(name+".smali")).read_text().splitlines()
         require(" interface " in lines[0] and ".method public abstract "+method in lines, name)
+    observer = (browser/"WebContentsObserver.smali").read_text().splitlines()
+    for method in ["constructor <init>(Lorg/chromium/content_public/browser/WebContents;)V",
+                   "final observe(Lorg/chromium/content_public/browser/WebContents;)V",
+                   "navigationEntryCommitted(Lorg/chromium/content_public/browser/LoadCommittedDetails;)V",
+                   "mediaStartedPlaying()V", "mediaStoppedPlaying()V", "webContentsDestroyed()V"]:
+        require(".method public " + method in observer, "WebContentsObserver." + method)
+    url = (browser.parents[1]/"url/GURL.smali").read_text().splitlines()
+    require(".method public getSpec()Ljava/lang/String;" in url, "GURL.getSpec")
     path = dev/"app/MainActivity.smali"
     text = path.read_text()
     require(".super Ldev/cobalt/coat/CobaltActivity;" in text.splitlines()
@@ -102,7 +111,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--direct-vp9", action="store_true",
                         help="opt in to the pinned native clear VP9/PQ adapter for Shield")
+    parser.add_argument("--webm-pq", action="store_true",
+                        help="also enable clear VP9.2 WebM negotiation on a checked 4K HDR10 output")
     args = parser.parse_args()
+    if args.webm_pq and not args.direct_vp9:
+        parser.error("--webm-pq requires --direct-vp9")
     stage = Path(tempfile.mkdtemp(dir=ROOT, prefix="review-"))
     print("Staging in", stage, flush=True)
     os.chdir(stage)
@@ -122,6 +135,8 @@ def main():
     if args.direct_vp9:
         require(tag == "v2.0.3", "direct codec ABI needs review")
         shutil.copytree(ROOT/"direct", "direct", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        if args.webm_pq:
+            shutil.copy2(ROOT/"direct/webm.js", "webm.js")
         subprocess.run(["python3", "direct/inject.py", "src"], check=True)
     subprocess.run(["./bridge.sh"], check=True)
     apk = "TizenTube-HDR.apk"
@@ -134,6 +149,11 @@ def main():
         require(z.read("assets/shield-range.js") == Path("qualityTabs.js").read_bytes(), "missing quality menu")
         require(z.read("classes4.dex") == Path("compiled/classes.dex").read_bytes()
                 and b"Ldev/cobalt/coat/ShieldHdr;" in z.read("classes2.dex"), "missing bridge")
+        has_webm = b"Ldev/cobalt/media/ShieldWebm;" in z.read("classes4.dex")
+        require(has_webm == args.webm_pq and ("assets/shield-webm.js" in z.namelist()) == args.webm_pq,
+                "unexpected WebM extension configuration")
+        if args.webm_pq:
+            require(z.read("assets/shield-webm.js") == Path("webm.js").read_bytes(), "WebM extension")
         if args.direct_vp9:
             adapter = b"Ldev/cobalt/media/ShieldDirect;"
             require(all(adapter in z.read(name) for name in ("classes2.dex", "classes4.dex")), "missing direct adapter")

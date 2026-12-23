@@ -1041,6 +1041,45 @@ index 0000000..887813b
 +}
 +#endif
 +#endif
+diff --git a/app/src/main/java/app/hdrtube/decoder/DecoderStartup.kt b/app/src/main/java/app/hdrtube/decoder/DecoderStartup.kt
+new file mode 100644
+index 0000000..2b2ef1d
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/decoder/DecoderStartup.kt
+@@ -0,0 +1,33 @@
++package app.hdrtube.decoder
++
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.atomic.AtomicReference
++
++/** One optional head start per selected track. Only a decoder worker may wait.
++ * A format mismatch, playback error or quick navigation releases a late result
++ * without waiting on the main thread. A claimed decoder has a single owner. */
++internal class DecoderStartup<T : Any>(private val open: () -> T?, private val close: (T) -> Unit) {
++  private val slot = AtomicReference<CompletableFuture<T?>?>()
++
++  fun start() {
++    val pending = CompletableFuture<T?>()
++    if (!slot.compareAndSet(null, pending)) return
++    try {
++      Thread({
++        pending.complete(runCatching { open() }.getOrNull())
++      }, "ShieldHDR:Open").start()
++    } catch (_: Exception) {
++      slot.compareAndSet(pending, null)
++      pending.complete(null)
++    }
++  }
++
++  fun claim(): T? {
++    val pending = slot.getAndSet(null) ?: return open()
++    return pending.join()
++  }
++
++  fun discard() {
++    slot.getAndSet(null)?.thenAcceptAsync { it?.let(close) }
++  }
++}
 diff --git a/app/src/main/java/app/hdrtube/decoder/DirectStream.kt b/app/src/main/java/app/hdrtube/decoder/DirectStream.kt
 new file mode 100644
 index 0000000..9d9951e
@@ -1099,10 +1138,10 @@ index 0000000..9d9951e
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
 new file mode 100644
-index 0000000..09ad4fe
+index 0000000..95808bb
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,437 @@
 +package app.hdrtube.decoder
 +
 +import android.media.MediaCodec
@@ -1195,6 +1234,9 @@ index 0000000..09ad4fe
 +  private val packets = ArrayDeque<Packet>()
 +  private val pending = LinkedHashMap<Int, Picture>()
 +  private var staged: Picture? = null
++  private var announced = false
++  private var prerollTimeout: Runnable? = null
++
 +  private val busy = BooleanArray(DirectStream.SLOTS)
 +  private val meta = IntArray(21)
 +  private val pts = LongArray(1)
@@ -1315,7 +1357,7 @@ index 0000000..09ad4fe
 +    if (size != newSize) {
 +      check(inFlight == 0)
 +      closeContext()
-+      ctx = TegraVp9.nOpen(newSize.width, newSize.height, 4)
++      ctx = TegraVp9.openDecoder(newSize.width, newSize.height)
 +      check(ctx != 0L) { "Direct VP9 initialization failed" }
 +      size = newSize
 +      // Swapchain creation can take several frames. Start it during preroll,
@@ -1335,6 +1377,21 @@ index 0000000..09ad4fe
 +    Log.i(TAG, "Cobalt direct VP9 ${newSize.width}x${newSize.height} PQ in ${SystemClock.elapsedRealtime()-first}ms")
 +  }
 +
++  // The first output can end Cobalt's preroll after its 250 ms timeout.
++  // While the player is waiting, preserve the eight-picture preroll even
++  // if initial program preparation already took longer. Short clips,
++  // transitions, paused input and EOS need a separate bounded release.
++  private fun announce(gen: Int) {
++    if (announced || gen != generation || closed.get()) return
++    prerollTimeout?.let { display.removeCallbacks(it) }
++    prerollTimeout = null
++    announced = true
++    for ((id, p) in pending) {
++      if (gen != generation || closed.get()) break
++      event(3, gen) { writeInt(id); writeLong(p.pts); writeInt(if (p.handle == 0L) EOS else 0) }
++    }
++  }
++
 +  private fun emit(frame: Long, time: Long, flags: Int) {
 +    val id = serial++
 +    val gen = generation
@@ -1347,8 +1404,17 @@ index 0000000..09ad4fe
 +      pending[id] = Picture(frame, time)
 +      guarded {
 +        stageNext(gen)
-+        if (gen == generation && !closed.get())
-+          event(3, gen) { writeInt(id); writeLong(time); writeInt(flags) }
++        if (gen == generation && !closed.get()) {
++          when {
++            announced -> event(3, gen) { writeInt(id); writeLong(time); writeInt(flags) }
++            frame == 0L || pending.size >= DirectStream.PICTURES -> announce(gen)
++            prerollTimeout == null -> {
++              val task = Runnable { guarded { announce(gen) } }
++              prerollTimeout = task
++              check(display.postDelayed(task, 260L))
++            }
++          }
++        }
 +      }
 +    }
 +  }
@@ -1481,6 +1547,9 @@ index 0000000..09ad4fe
 +      val ok = staged == null || finishStaged(-1) == 1
 +      val unused = pending.size
 +      for (picture in pending.values) if (picture.handle != 0L) TegraVp9.nReleaseHeld(picture.handle)
++      prerollTimeout?.let { display.removeCallbacks(it) }
++      prerollTimeout = null
++      announced = false
 +      pending.clear()
 +      if (!closed.get()) decoder.post {
 +        inFlight -= unused
@@ -1608,7 +1677,7 @@ index bf74ef7..43027a3 100644
      val uvStride = (((width + 1) / 2) * 2 + 63) and 63.inv()
      if (!initForYuvFrame(width, height, yStride, uvStride, COLORSPACE_BT2020)) return false
 diff --git a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
-index 936aa70..6c44007 100644
+index 936aa70..5c9cc08 100644
 --- a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
 +++ b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
 @@ -28,7 +28,30 @@ class HdrVideoRenderer(
@@ -1656,7 +1725,7 @@ index 936aa70..6c44007 100644
 +
 +  override fun shouldForceRenderOutputBuffer(earlyUs: Long, elapsedSinceLastRenderUs: Long): Boolean {
 +    if (filling) return false
-+    if (earlyUs in 30_000..84_000L && config.embedded && decoderName == "VP9 Tegra Vulkan" &&
++    if (earlyUs in 30_000..VideoDeadline.MAX_EARLY_US && config.embedded && decoderName == "VP9 Tegra Vulkan" &&
 +        deadline.canQueue(renderPositionUs + earlyUs - streamOffsetUs)) {
 +      lastEarlyUs = earlyUs
 +      return true
@@ -1700,12 +1769,13 @@ index 936aa70..6c44007 100644
    }
 
    override fun supportsFormat(format: Format): Int {
-@@ -103,7 +158,15 @@ class HdrVideoRenderer(
+@@ -103,7 +158,16 @@ class HdrVideoRenderer(
      val inputSize = if (format.maxInputSize != Format.NO_VALUE) format.maxInputSize else 2 * 1024 * 1024
      cushionReady = false
      cushionStartMs = 0L
 -    return SoftHdrDecoder(codec, config, inputSize, colorHintsFor(format)).also {
 +    val source = tegraSource(format)
++    if (source == null) config.tegraSource?.startup?.discard()
 +    if (config.embedded) {
 +      val color = format.colorInfo
 +      android.util.Log.i("ShieldHDR", "Video ${format.sampleMimeType} ${format.width}x${format.height} " +
@@ -1717,7 +1787,7 @@ index 936aa70..6c44007 100644
        it.outputMode = outputModeForDecoder
        decoder = it
      }
-@@ -111,6 +174,17 @@ class HdrVideoRenderer(
+@@ -111,6 +175,17 @@ class HdrVideoRenderer(
 
    private var outputModeForDecoder = C.VIDEO_OUTPUT_MODE_NONE
 
@@ -1735,7 +1805,7 @@ index 936aa70..6c44007 100644
    override fun setDecoderOutputMode(outputMode: Int) {
      outputModeForDecoder = outputMode
      decoder?.outputMode = outputMode
-@@ -126,10 +200,11 @@ class HdrVideoRenderer(
+@@ -126,10 +201,11 @@ class HdrVideoRenderer(
      oldFormat: Format,
      newFormat: Format,
    ): DecoderReuseEvaluation {
@@ -1749,7 +1819,7 @@ index 936aa70..6c44007 100644
      return DecoderReuseEvaluation(
        decoderName, oldFormat, newFormat,
        DecoderReuseEvaluation.REUSE_RESULT_YES_WITHOUT_RECONFIGURATION, 0,
-@@ -160,17 +235,20 @@ class HdrVideoRenderer(
+@@ -160,17 +236,20 @@ class HdrVideoRenderer(
      }
 
      /** Parses Media3's CTA-861.3 "Type 1" static info block. */
@@ -1773,7 +1843,7 @@ index 936aa70..6c44007 100644
          maxCll = v[10].toFloat(),
          maxFall = v[11].toFloat(),
        )
-@@ -211,6 +289,19 @@ data class CodecString(val bitDepth: Int, val transfer: Transfer?, val bt2020: B
+@@ -211,6 +290,19 @@ data class CodecString(val bitDepth: Int, val transfer: Transfer?, val bt2020: B
    }
  }
 
@@ -1870,8 +1940,45 @@ index 0000000..931d7b6
 +    const val LIMIT = 4 * 1024 * 1024
 +  }
 +}
+diff --git a/app/src/main/java/app/hdrtube/decoder/ShaderWarmup.kt b/app/src/main/java/app/hdrtube/decoder/ShaderWarmup.kt
+new file mode 100644
+index 0000000..4c35eb0
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/decoder/ShaderWarmup.kt
+@@ -0,0 +1,31 @@
++package app.hdrtube.decoder
++
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * Reserve the first GPU initialization before starting its I/O thread. Otherwise
++ * a decoder can get into nOpen while the thread is still reading the cache,
++ * compile without that cache, and race a second compilation into the idle slot.
++ */
++internal class ShaderWarmup {
++  private val started = AtomicBoolean()
++  private val done = CountDownLatch(1)
++  @Volatile var verified = false
++    private set
++
++  fun begin(): Boolean = started.compareAndSet(false, true)
++
++  // Signal as soon as the native programs are published. Disk writes can follow.
++  fun build(load: () -> ByteArray?): ByteArray? = try {
++    load().also { verified = it != null && it.isNotEmpty() }
++  } finally {
++    done.countDown()
++  }
++
++  // Decoder worker only. If storage or setup fails, normal nOpen still gets a
++  // chance to initialize from scratch. Never block UI or provider callbacks.
++  fun await(timeoutMs: Long = 1800): Boolean =
++    started.get() && done.await(timeoutMs, TimeUnit.MILLISECONDS)
++}
 diff --git a/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt b/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
-index 75304a0..00bbdfd 100644
+index 75304a0..77ed653 100644
 --- a/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
 +++ b/app/src/main/java/app/hdrtube/decoder/SoftHdrDecoder.kt
 @@ -39,6 +39,10 @@ data class DecoderConfig(
@@ -1931,7 +2038,7 @@ index 75304a0..00bbdfd 100644
 -      if (config.helperPath != null) {
 +      if (config.embedded && codec == NativeDecoder.CODEC_VP9 && config.tegraSource != null &&
 +        colorHints.transfer == Transfer.PQ && colorHints.bt2020 && !colorHints.fullRange) {
-+        tegra = TegraVp9.open(config.tegraSource)
++        tegra = config.tegraSource.startup.claim()
 +        c = tegra?.ptr ?: 0L
 +        android.util.Log.i("ShieldHDR", if (c != 0L) "VP9 Vulkan decoder opened" else "Using software VP9")
 +      }
@@ -1939,7 +2046,7 @@ index 75304a0..00bbdfd 100644
          c = NativeDecoder.nOpen(codec, openThreads, config.av1MaxFrameDelay, config.av1FilmGrain,
            config.skipFilters, config.helperPath)
          if (c == 0L) {
-@@ -146,18 +160,25 @@ class SoftHdrDecoder(
+@@ -146,18 +160,28 @@ class SoftHdrDecoder(
      }, "HdrTube:SoftDecoder")
      thread.start()
      if (opened.take() == 0L) throw SoftDecoderException("Failed to open decoder: ${NativeDecoder.nOpenError()}")
@@ -1948,7 +2055,11 @@ index 75304a0..00bbdfd 100644
 +    outputBufferCount = tegra?.source?.outputBuffers ?: config.outputBuffers
      repeat(config.inputBuffers) {
        val b = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DIRECT)
-       b.ensureSpaceForWrite(initialInputSize)
+-      b.ensureSpaceForWrite(initialInputSize)
++      // Media3 grows individual input buffers on demand. Most inter
++      // frames fit in 256 KiB. Reserve the large default only for the
++      // first keyframe instead of allocating it eight times up front.
++      b.ensureSpaceForWrite(if (tegra != null && it != 0) minOf(initialInputSize, 256 * 1024) else initialInputSize)
        availableInputs.addLast(b)
      }
 -    repeat(config.outputBuffers) {
@@ -1968,7 +2079,7 @@ index 75304a0..00bbdfd 100644
 
    override fun setOutputStartTimeUs(outputStartTimeUs: Long) {
      this.outputStartTimeUs = outputStartTimeUs
-@@ -193,8 +214,9 @@ class SoftHdrDecoder(
+@@ -193,8 +217,9 @@ class SoftHdrDecoder(
      queuedOutputs.removeFirstOrNull()
    }
 
@@ -1979,7 +2090,7 @@ index 75304a0..00bbdfd 100644
        flushGeneration++
        while (queuedInputs.isNotEmpty()) recycleInput(queuedInputs.removeFirst())
        dequeuedInput?.let { recycleInput(it) }
-@@ -205,20 +227,29 @@ class SoftHdrDecoder(
+@@ -205,20 +230,29 @@ class SoftHdrDecoder(
        ended = false
        skippedOutputs = 0
      }
@@ -2015,7 +2126,7 @@ index 75304a0..00bbdfd 100644
    }
 
    private fun releaseOutputBuffer(buffer: HdrFrame) = synchronized(lock) {
-@@ -246,6 +277,8 @@ class SoftHdrDecoder(
+@@ -246,6 +280,8 @@ class SoftHdrDecoder(
    private fun canWork(): Boolean =
      availableOutputs.isNotEmpty() && !ended && (queuedInputs.isNotEmpty() || draining)
 
@@ -2024,7 +2135,7 @@ index 75304a0..00bbdfd 100644
    private fun runLoop() {
      while (true) {
        val out: HdrFrame
-@@ -271,10 +304,15 @@ class SoftHdrDecoder(
+@@ -271,10 +307,15 @@ class SoftHdrDecoder(
        try {
          synchronized(nativeLock) {
            if (generation != flushGeneration) return@synchronized
@@ -2042,7 +2153,7 @@ index 75304a0..00bbdfd 100644
                keepOut = publishFrame(out, generation)
                return@synchronized
              }
-@@ -287,7 +325,7 @@ class SoftHdrDecoder(
+@@ -287,7 +328,7 @@ class SoftHdrDecoder(
              NativeDecoder.AGAIN -> Unit
              NativeDecoder.UNSUPPORTED_LAYOUT ->
                throw SoftDecoderException("Only 4:2:0 video is supported")
@@ -2051,7 +2162,7 @@ index 75304a0..00bbdfd 100644
            }
            if (isDraining) {
              idle = true
-@@ -295,16 +333,23 @@ class SoftHdrDecoder(
+@@ -295,16 +336,23 @@ class SoftHdrDecoder(
            }
            if (input == null) return@synchronized
            if (input.isEndOfStream) {
@@ -2078,7 +2189,7 @@ index 75304a0..00bbdfd 100644
            }
          }
        } catch (e: SoftDecoderException) {
-@@ -355,7 +400,10 @@ class SoftHdrDecoder(
+@@ -355,7 +403,10 @@ class SoftHdrDecoder(
        else -> false
      }
      out.fullRange = meta[NativeDecoder.META_FULL_RANGE] != 0 || hints.fullRange
@@ -2090,7 +2201,7 @@ index 75304a0..00bbdfd 100644
      val start = outputStartTimeUs
      if (start != C.TIME_UNSET && timeUs < start) {
        synchronized(lock) { if (generation == flushGeneration) skippedOutputs++ }
-@@ -379,17 +427,22 @@ class SoftHdrDecoder(
+@@ -379,17 +430,22 @@ class SoftHdrDecoder(
      return true
    }
 
@@ -2120,10 +2231,10 @@ index 75304a0..00bbdfd 100644
  }
 diff --git a/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
 new file mode 100644
-index 0000000..9bd7a47
+index 0000000..93f56da
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,184 @@
 +package app.hdrtube.decoder
 +
 +import android.content.Context
@@ -2140,9 +2251,12 @@ index 0000000..9bd7a47
 +/** Shield-only VP9 profile 2 decoder. Its picture handles never cross into libsoftdec. */
 +object TegraVp9 {
 +  class Source private constructor(val width: Int, val height: Int) {
-+    // Reserve two additional presentation intervals at 4K. The native
-+    // pool allocates each image only when references and outputs need it.
-+    val outputBuffers get() = if (height == 2160) 10 else 8
++    internal val startup = DecoderStartup({
++      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
++      open(this)
++    }, Session::close)
++    // Landscape and portrait 4K use the same pixel budget and queue.
++    val outputBuffers get() = if (width * height == 3840 * 2160) 10 else 8
 +
 +    // HLS can lose color information between the pinned master and the video
 +    // sample format. Accept missing fields, but never override a contradiction.
@@ -2192,8 +2306,16 @@ index 0000000..9bd7a47
 +      }
 +
 +      internal fun selected(width: Int, height: Int, codecs: String?): Source? {
-+        if (!(width == 3840 && height == 2160 || width == 2560 && height == 1440 ||
-+            width == 1920 && height == 1080)) return null
++        val long = maxOf(width, height)
++        val short = minOf(width, height)
++        val supported = when (short) {
++          2160 -> long == 3840 || long == 2160
++          1440 -> long == 2560 || long == 1440
++          1080 -> long == 1920 || long == 1080
++          720 -> height == 1280 || long == 720
++          else -> false
++        }
++        if (!supported) return null
 +        return if (isPq(videoCodec(codecs) ?: return null)) Source(width, height) else null
 +      }
 +    }
@@ -2208,32 +2330,42 @@ index 0000000..9bd7a47
 +
 +  internal fun supportsDirect(): Boolean = available
 +
++  private val warmup = ShaderWarmup()
++  internal fun programsReady(): Boolean = warmup.verified
++
 +  internal fun prepare(context: Context) {
++    if (!warmup.begin()) return
 +    Thread({
-+      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-+      if (available) {
-+        val start = android.os.SystemClock.elapsedRealtime()
-+        val cache = runCatching {
-+          // Keep the driver's reusable pipeline data across APK refreshes.
-+          // The OS can evict it under storage pressure. Native code checks
-+          // the Vulkan header and device identity before using any entry.
-+          ShaderCache(File(context.applicationContext.cacheDir, "tegra-vp9-v1.bin"))
-+        }.getOrNull()
-+        val previous = cache?.read()
-+        runCatching { nPrepareCached(previous) }
-+          .onSuccess { data ->
-+            Log.i("ShieldHDR", "GPU programs prepared in ${android.os.SystemClock.elapsedRealtime() - start}ms")
-+            runCatching { cache?.update(previous, data) }
-+              .onFailure { Log.w("ShieldHDR", "Could not save GPU programs", it) }
-+          }
-+          .onFailure { Log.w("ShieldHDR", "GPU preparation unavailable", it) }
-+      }
++      var cache: ShaderCache? = null
++      var previous: ByteArray? = null
++      val start = android.os.SystemClock.elapsedRealtime()
++      val data = runCatching {
++        warmup.build {
++          android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
++          if (!available) return@build null
++          // The native loader validates the cache header and driver identity.
++          cache = runCatching {
++            ShaderCache(File(context.applicationContext.cacheDir, "tegra-vp9-v1.bin"))
++          }.getOrNull()
++          previous = cache?.read()
++          nPrepareCached(previous)
++        }
++      }.onFailure { Log.w("ShieldHDR", "GPU preparation unavailable", it) }.getOrNull()
++      if (data != null)
++        Log.i("ShieldHDR", "GPU programs prepared in ${android.os.SystemClock.elapsedRealtime() - start}ms")
++      runCatching { cache?.update(previous, data) }
++        .onFailure { Log.w("ShieldHDR", "Could not save GPU programs", it) }
 +    }, "ShieldHDR:Prepare").start()
++  }
++
++  internal fun openDecoder(width: Int, height: Int): Long {
++    warmup.await()
++    return nOpen(width, height, 4)
 +  }
 +
 +  internal fun open(source: Source): Session? {
 +    if (!available) return null
-+    val ptr = runCatching { nOpen(source.width, source.height, 4) }
++    val ptr = runCatching { openDecoder(source.width, source.height) }
 +      .onFailure { Log.w("ShieldHDR", "Could not open Vulkan decoder", it) }.getOrDefault(0L)
 +    return if (ptr == 0L) null else Session(ptr, source)
 +  }
@@ -2289,10 +2421,10 @@ index 0000000..9bd7a47
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt b/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt
 new file mode 100644
-index 0000000..6afd5b4
+index 0000000..4317f6e
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/VideoDeadline.kt
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,79 @@
 +package app.hdrtube.decoder
 +
 +import kotlin.math.abs
@@ -2305,6 +2437,11 @@ index 0000000..6afd5b4
 +internal class VideoDeadline {
 +  companion object {
 +    private const val LOOKAHEAD_NS = 90_000_000L
++    // Keep a 3 ms margin inside the presentation window. Media3's own
++    // clock can lag the host by another window during a correction. Only
++    // the real host deadline below can authorize any early submission.
++    private const val SUBMIT_AHEAD_NS = LOOKAHEAD_NS - 3_000_000L
++    const val MAX_EARLY_US = 2 * SUBMIT_AHEAD_NS / 1000L
 +    // Count every 60 Hz timestamp in the lookahead, even when the first
 +    // one is due immediately after the renderer wakes.
 +    const val PENDING_FRAMES = ((LOOKAHEAD_NS * 60 + 999_999_999L) / 1_000_000_000L).toInt()
@@ -2354,7 +2491,7 @@ index 0000000..6afd5b4
 +  // own clock. Pull forward only pictures whose real Cobalt deadline is near.
 +  fun canQueue(timeUs: Long, now: Long = System.nanoTime()): Boolean {
 +    val due = target(timeUs, now)
-+    return due > now && due - now <= 76_000_000L
++    return due > now && due - now <= SUBMIT_AHEAD_NS
 +  }
 +
 +  fun target(timeUs: Long, now: Long = System.nanoTime()): Long {
@@ -3649,10 +3786,10 @@ index 0000000..056e93a
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
 new file mode 100644
-index 0000000..f6f35df
+index 0000000..87af4b9
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,962 @@
 +package app.hdrtube.yt
 +
 +import android.content.Context
@@ -3695,6 +3832,7 @@ index 0000000..f6f35df
 +  private var finished = false
 +  private var clockStarted = false
 +  private var join: LiveHdr.Join? = null
++  private var indexed = false
 +
 +  // Only an explicit Cobalt seek starts a new budget. Automatic seeks
 +  // and a change of transport share the same 18 seconds of playback.
@@ -3728,16 +3866,20 @@ index 0000000..f6f35df
 +    // not request yet another forward seek.
 +    finished = true
 +    join = null
++    indexed = false
 +  }
 +
-+  fun preroll(plan: LiveHdr.Join?) { join = plan }
++  fun preroll(plan: LiveHdr.Join?, indexedStart: Boolean = false) {
++    join = plan
++    indexed = !finished && plan == null && indexedStart
++  }
 +
 +  // While hidden, stale pictures need no RGB output. Allow one unit of
 +  // delay and two of catch-up, leaving 350 ms for the backup segment.
 +  // No speculative recovery on a discontinuity, pause or second load.
 +  private val lagLimitMs get() = join?.let {
 +    ((it.backup - it.start - 350L) / 3L).coerceIn(0L, VodHandoff.MAX_LAG_MS)
-+  } ?: 350L
++  } ?: if (indexed) VodHandoff.MAX_LAG_MS else 350L
 +
 +  fun buffering(now: Long) {
 +    if (readyAt >= 0) finished = true
@@ -3755,7 +3897,7 @@ index 0000000..f6f35df
 +  // after the first READY even if the decoder has not caught up.
 +  private var measuring = false
 +  fun catchingUp(now: Long, driftMs: Long, pictureLag: Long?): Boolean {
-+    if (measuring || readyAt < 0L || join == null) return false
++    if (measuring || readyAt < 0L || (join == null && !indexed)) return false
 +    if (now - readyAt !in 0L..1499L ||
 +        (driftMs <= 45L && pictureLag != null && pictureLag <= 75L)) {
 +      measuring = true
@@ -3844,6 +3986,14 @@ index 0000000..f6f35df
 +/** Use spare throughput only while Cobalt's original picture is visible. */
 +internal object VodHandoff {
 +  const val MAX_LAG_MS = 600L
++
++  // Early in an indexed clip the first keyframe is close enough to
++  // reconstruct its prefix. Leave more lead for a full 4K picture.
++  // A later seek or a different speed keeps the normal keyframe path.
++  fun indexedStart(target: Long, rate: Float, width: Int, height: Int): Long? {
++    if (target !in 0L..2000L || rate !in 0.99f..1.01f) return null
++    return target + if (width * height == 3840 * 2160) 470L else 250L
++  }
 +  fun speed(rate: Float, lagMs: Long): Float {
 +    if (lagMs !in 21..MAX_LAG_MS || rate !in 0.9f..1.05f) return rate
 +    return rate + ((lagMs - 12) / LiveCatchUp.MAX_MS.toFloat()).coerceAtMost(0.6f)
@@ -4008,11 +4158,13 @@ index 0000000..f6f35df
 +  height: Int,
 +  private val onFailure: () -> Unit,
 +  mediaCalls: okhttp3.Call.Factory = Http.client,
++  private val short: Boolean = false,
 +) {
 +  private val live = result.video.isLive
 +  private var dashFallback: MediaSource? = null
 +  private var recording: LiveHdr? = null
 +  private var canPreroll = false
++  private var prepared: TegraVp9.Source? = null
 +  private var firstMedia: VodMediaCalls? = null
 +  private val startup = if (live) null else VodStartupTiming()
 +  private val window = result.live?.window
@@ -4073,10 +4225,13 @@ index 0000000..f6f35df
 +  private var livePrefix = false
 +
 +  init {
++    val prefs = Prefs(context)
 +    require(surface.isValid && width > 0 && height > 0)
 +    if (live) require(result.live?.width == width && result.live.height == height)
-+    else require(width == 3840 && height == 2160)
-+    val prefs = Prefs(context)
++    else if (short) {
++      val native = HdrProbe.recordingTrack(result.video, prefs.maxHeight.takeIf { it > 0 } ?: 2160, true)
++      require(native?.width == width && native.height == height)
++    } else require(width == 3840 && height == 2160)
 +    val details = result.video
 +    val dsf = OkHttpDataSource.Factory(mediaCalls)
 +    val highRes: Boolean
@@ -4092,6 +4247,7 @@ index 0000000..f6f35df
 +      val ceiling = prefs.maxHeight.takeIf { it > 0 } ?: 2160
 +      val eligible = details.hdrVideo.filter {
 +        if (fusion) it.width == 1280 && it.height == 720 && it.transfer == 16 && it.fps > 30
++        else if (short) it.width == width && it.height == height
 +        else it.width in 1..width && it.height == minOf(height, ceiling)
 +      }
 +      val sel = requireNotNull(StreamSelector.select(details.copy(formats = eligible), height, prefs.effectiveCodec))
@@ -4111,10 +4267,10 @@ index 0000000..f6f35df
 +          hls == null || TegraVp9.Source.selected(hls.width, hls.height, hls.selectedCodecs) != null
 +        }
 +      }
++      canPreroll = tegraSource != null
 +      if (hls != null) {
 +        Log.i("ShieldHDR", hls.reason)
 +        recording = hls
-+        canPreroll = tegraSource != null
 +        dashFallback = dash
 +        val calls = VodMediaCalls(mediaCalls)
 +        firstMedia = calls
@@ -4208,6 +4364,10 @@ index 0000000..f6f35df
 +          }
 +        }
 +      })
++      // Overlap GPU picture allocation with the first media requests.
++      // Only a confirmed fixed-size VP9.2 PQ track can use this path.
++      prepared = tegraSource
++      tegraSource?.startup?.start()
 +      player.setMediaSource(source)
 +      // Let the first host timestamp choose the initial fragment before any network load.
 +    } catch (e: Exception) {
@@ -4337,8 +4497,12 @@ index 0000000..f6f35df
 +        }
 +      // Start with the nearest live boundary. A slow first request may
 +      // miss it. Only in that case request a second complete segment.
++      // A verified 4K prefix can catch up using the same bounded burst
++      // as indexed playback. Other live paths still retry at 350 ms.
++      val catchUpLimit = if (livePrefix && rate == 1f && renderer.decoderName == "VP9 Tegra Vulkan")
++        VodHandoff.MAX_LAG_MS else 350L
 +      val missedLive = window != null && !qualified && !liveRetry && !first &&
-+        playing && !jumped && drift > 350 && player.playbackState == Player.STATE_READY
++        playing && !jumped && drift > catchUpLimit && player.playbackState == Player.STATE_READY
 +      // The follower can have advanced by one poll after the pause.
 +      // Let the host catch it on resume without flushing decoded frames.
 +      if (!first && !jumped && (FollowerPause.needsWait(playing, lastRate, drift) ||
@@ -4355,6 +4519,8 @@ index 0000000..f6f35df
 +          }
 +          else -> null
 +        }
++        val indexedStart = if (first && canPreroll && recording == null && !live)
++          prepared?.let { VodHandoff.indexedStart(target, rate, it.width, it.height) } else null
 +        val seek = when {
 +          !playing -> target
 +          window != null -> {
@@ -4369,15 +4535,17 @@ index 0000000..f6f35df
 +          recover != null -> recover
 +          join != null -> join.start
 +          recording != null -> recording!!.nextSegment(target + (650 * rate).toLong())
++          indexedStart != null -> indexedStart
 +          else -> target + (1450 * rate).toLong()
 +        }
 +        Log.i("ShieldHDR", "Seek target=$target seek=$seek liveOrigin=${window?.originMs} segment=${window?.segmentMs} playing=$playing")
-+        if (first) startup?.preroll(join)
++        if (first) startup?.preroll(join, indexedStart != null)
 +        if (canAdjust) {
 +          seekJoin = join
 +          seekCorrectionUntil = now + (seek - target).coerceAtLeast(0L) + 2500L
 +        }
-+        val exact = !playing || join != null || (window != null && seek % window.segmentMs != 0L)
++        val exact = !playing || join != null || indexedStart != null ||
++          (window != null && seek % window.segmentMs != 0L)
 +        player.setSeekParameters(if (exact) androidx.media3.exoplayer.SeekParameters.EXACT
 +          else androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
 +        pausedSeek = !playing
@@ -4474,7 +4642,7 @@ index 0000000..f6f35df
 +      VodHandoff.cleanStart(now - start.timeMs, selectedFps, renderer.decodedFrames - start.decoded,
 +        status.renderedFrames - start.drawn, renderer.queuedAhead, drift,
 +        target - (status.lastDrawnUs - renderer.presentationOffsetUs) / 1000)
-+    if (cleanVod) Log.i("ShieldHDR", "Full-rate 4K start after ${now - start.timeMs}ms of playback")
++    if (cleanVod) Log.i("ShieldHDR", "Full-rate HDR start after ${now - start.timeMs}ms of playback")
 +    if (cleanVod || (quickLive && abs(drift) <= 50 &&
 +        status.hdrSurface && status.renderedFrames > 0 && renderer.decodedFrames >= 5 &&
 +        status.lastDrawnUs != C.TIME_UNSET &&
@@ -4558,7 +4726,8 @@ index 0000000..f6f35df
 +    if (fusion) return "4K detail with 720p HDR"
 +    val signal = if (s.transfer == Transfer.HLG) "HLG" else "HDR10"
 +    val phase = if (!live && f.frameRate > 50) " test" else ""
-+    return "${f.height}p$fps $signal$phase"
++    val size = if (short && f.width > 0) minOf(f.width, f.height) else f.height
++    return "${size}p$fps $signal$phase"
 +  }
 +
 +  fun stats(): String {
@@ -4575,6 +4744,8 @@ index 0000000..f6f35df
 +    clock.removeCallbacks(resumeClock)
 +    clock.removeCallbacks(endCatchUp)
 +    released = true
++    prepared?.startup?.discard()
++    prepared = null
 +    firstMedia?.expire()
 +    liveAhead?.release()
 +    track?.release()
@@ -4583,10 +4754,10 @@ index 0000000..f6f35df
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..0b2e612
+index 0000000..1af0960
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,281 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -4633,15 +4804,33 @@ index 0000000..0b2e612
 +      }
 +    }
 +
++    // Only an explicit Shorts route may use a portrait, square or
++    // sub-4K recording. Never infer this from duration or force a
++    // vertical stream into a 16:9 buffer.
++    internal fun recordingTrack(video: VideoDetails, cap: Int, short: Boolean): AdaptiveFormat? {
++      if (video.isLive) return null
++      return video.hdrVideo.asSequence().filter { track ->
++        (track.codec == VideoCodec.VP9 || track.codec == VideoCodec.AV1) &&
++          track.width in 1..3840 && track.height in 1..3840 &&
++          minOf(track.width, track.height) <= minOf(cap, 2160) &&
++          (short || track.width == 3840 && track.height == 2160)
++      }.maxWithOrNull(compareBy<AdaptiveFormat> { it.width * it.height }.thenBy { it.fps })
++    }
++
 +    private val videoId = Regex("[a-zA-Z0-9_-]{11}")
 +    @Volatile private var cached: Result? = null
 +
-+    fun resolve(id: String, prefs: Prefs, embedded: Boolean = false): Result {
++    internal fun canPrepare(track: AdaptiveFormat, infoOnly: Boolean): Boolean =
++      !infoOnly && track.isVideo && track.isHdr && (track.transfer == 16 || track.transfer == -1) &&
++        TegraVp9.Source.selected(track.width, track.height, track.codecs) != null
++
++    fun resolve(id: String, prefs: Prefs, embedded: Boolean = false,
++                onTrack: ((AdaptiveFormat) -> Unit)? = null): Result {
 +      if (embedded) cached?.takeIf { it.video.id == id && SystemClock.elapsedRealtime() - it.time < 15_000 }?.let { return it }
 +      val video = YouTube.details(id)
 +      val live = if (video.isLive) {
 +        runCatching {
-+          if (embedded) LiveHdr.resolveEmbedded(video, prefs.effectiveCodec)
++          if (embedded) LiveHdr.resolveEmbedded(video, prefs.effectiveCodec, onTrack)
 +          else video.hlsManifestUrl?.let { LiveHdr.resolve(it, prefs.maxHeight, prefs.effectiveCodec) }
 +        }.onFailure {
 +          android.util.Log.i("ShieldHDR", "Live metadata unavailable: ${it.javaClass.simpleName}")
@@ -4649,7 +4838,7 @@ index 0000000..0b2e612
 +      } else null
 +      val recording = if (embedded && !video.isLive && !prefs.experimentalDetail &&
 +        (prefs.maxHeight == 0 || prefs.maxHeight >= 2160)) {
-+        LiveHdr.resolveRecording(video, prefs.effectiveCodec)
++        LiveHdr.resolveRecording(video, prefs.effectiveCodec, onTrack)
 +      } else null
 +      return Result(video, live, SystemClock.elapsedRealtime(), recording).also { if (embedded) cached = it }
 +    }
@@ -4678,6 +4867,7 @@ index 0000000..0b2e612
 +  @Volatile private var failed = ""
 +  @Volatile private var recoverLive = ""
 +  private val label = SessionLabel()
++  private var onReady: android.os.ResultReceiver? = null
 +  private var lastLog = 0L
 +  private val timeout = Runnable {
 +    // Report an expired session to the host when the next sync arrives.
@@ -4693,6 +4883,7 @@ index 0000000..0b2e612
 +    player = null
 +    output?.release()
 +    output = null
++    onReady = null
 +    label.clear()
 +    session = ""
 +  }
@@ -4701,8 +4892,12 @@ index 0000000..0b2e612
 +    if (callingPackage != "io.gh.reisxd.tizentube.cobalt.hdr") return null
 +    if (method == "warm") return Bundle.EMPTY
 +    if (arg == "1" && (method == "codecSupport" || method == "codec")) {
++      TegraVp9.prepare(requireNotNull(context))
 +      val available = TegraVp9.supportsDirect()
-+      if (method == "codecSupport") return Bundle().apply { putBoolean("available", available) }
++      if (method == "codecSupport") return Bundle().apply {
++        putBoolean("available", available)
++        putBoolean("prepared", available && TegraVp9.programsReady())
++      }
 +      if (!available || extras == null) return null
 +      val endpoint = DirectVp9.open(extras) ?: return null
 +      return Bundle().apply { putBinder("codec", endpoint) }
@@ -4711,26 +4906,39 @@ index 0000000..0b2e612
 +    val ctx = requireNotNull(context)
 +    if (method == "hdr") {
 +      val prefs = Prefs(ctx)
-+      val result = runCatching { resolve(arg, prefs, embedded = true) }.onFailure {
++      val infoOnly = extras?.getBoolean("infoOnly") == true
++      // Overlap program preparation with the manifest requests, only after
++      // track selection has identified a supported HDR signal. No pictures,
++      // decoder or surface are allocated while a lookup is in flight.
++      val onTrack: (AdaptiveFormat) -> Unit = { track ->
++        if (canPrepare(track, infoOnly)) TegraVp9.prepare(ctx)
++      }
++      val result = runCatching { resolve(arg, prefs, embedded = true, onTrack = onTrack) }.onFailure {
 +        Log.i("ShieldHDR", "Source lookup failed: ${it.javaClass.simpleName}")
 +      }.getOrElse { return refusal(it) }
 +      val video = result.video
 +      val live = result.live
 +      val cap = prefs.maxHeight.takeIf { it > 0 } ?: 2160
-+      val best = video.hdrVideo.filter { it.height == 2160 && it.height <= cap && it.width == 3840 }
-+        .maxByOrNull { it.height }
++      val best = recordingTrack(video, cap, extras?.getBoolean("short") == true)
++      val eligible = if (video.isLive) live != null else best != null
++      val active = eligible && !infoOnly
++      // A cache hit or an indexed recording skips manifest selection.
++      if (active) {
++        if (best != null) onTrack(best)
++        if (live != null && TegraVp9.Source.selected(live.width, live.height, live.selectedCodecs) != null)
++          TegraVp9.prepare(ctx)
++      }
 +      return Bundle().apply {
 +        // Expose only the broadcast clock to the signed client. The media
 +        // URLs and segment payloads stay in the decoder process.
 +        live?.window?.let { putLong("liveEdgeMs", it.head * it.segmentMs + it.phaseMs) }
-+        // Only a prepared, seekable 4K VP9 recording may open while
-+        // the browser is still loading its first picture.
-+        putBoolean("preroll", !video.isLive && best != null && result.recording?.let {
-+          it.width == 3840 && it.height == 2160 && it.fps in 59f..60.1f &&
-+            it.firstJoin(0L, 1f, false) != null
-+        } == true)
-+        putBoolean("prime", live?.window?.canPrime == true && !prime(result, extras))
-+        putBoolean("hdr", if (video.isLive) live != null else best != null)
++        // A verified, indexed PQ track can start at frame zero while the
++        // browser is loading. HLS also needs a validated opening segment.
++        val preroll = active && !video.isLive && best != null && canPrepare(best, infoOnly) &&
++          (result.recording == null || result.recording.firstJoin(0L, 1f, false) != null)
++        putBoolean("preroll", preroll)
++        putBoolean("prime", active && live?.window?.canPrime == true && !prime(result, extras))
++        putBoolean("hdr", eligible)
 +        putInt("width", live?.width ?: best?.width ?: 0)
 +        putInt("height", live?.height ?: best?.height ?: 0)
 +        putInt("fps", live?.fps?.toInt() ?: best?.fps ?: 0)
@@ -4747,8 +4955,13 @@ index 0000000..0b2e612
 +        val result = cached?.takeIf { it.video.id == arg } ?: return null
 +        @Suppress("DEPRECATION")
 +        val target = data.getParcelable<Surface>("surface") ?: return null
-+        val width = data.getInt("width").coerceIn(320, 3840)
-+        val height = data.getInt("height").coerceIn(180, 2160)
++        val width = data.getInt("width")
++        val height = data.getInt("height")
++        val short = data.getBoolean("short") && !result.video.isLive
++        if (width !in 1..3840 || height !in 1..3840 || minOf(width, height) > 2160) {
++          target.release()
++          return null
++        }
 +        val first = pending.getAndSet(null)?.let {
 +          if (it.token == token && it.window === result.live?.window) it else { it.expire(); null }
 +        }
@@ -4756,6 +4969,8 @@ index 0000000..0b2e612
 +          stop()
 +          failed = ""
 +          session = token
++          @Suppress("DEPRECATION")
++          onReady = data.getParcelable<android.os.ResultReceiver>("onReady")
 +          output = target
 +          val fail = {
 +            main.post {
@@ -4771,7 +4986,7 @@ index 0000000..0b2e612
 +            Unit
 +          }
 +          try {
-+            player = EmbeddedPlayer(ctx, result, target, width, height, fail, first ?: Http.client)
++            player = EmbeddedPlayer(ctx, result, target, width, height, fail, first ?: Http.client, short)
 +            main.postDelayed(timeout, 5000)
 +          } catch (e: Exception) {
 +            Log.w("ShieldHDR", "Surface unavailable", e)
@@ -4789,7 +5004,15 @@ index 0000000..0b2e612
 +        val position = data.getLong("ms") + if (playing) (elapsed * speed).toLong() else 0
 +        val active = player ?: return@post
 +        active.sync(position, playing, speed, data.getBoolean("menu"))
-+        label.update(token, active.label())
++        val quality = active.label()
++        label.update(token, quality)
++        // The caller has already returned from sync with the previous label.
++        // Nudge it once, after publishing a verified signal for this session.
++        // Older hosts continue to observe the result on their next sync.
++        if (quality.isNotEmpty()) onReady?.let { receiver ->
++          onReady = null
++          runCatching { receiver.send(1, null) }
++        }
 +        if (SystemClock.elapsedRealtime() - lastLog > 3000) {
 +          Log.i("ShieldHDR", active.stats())
 +          lastLog = SystemClock.elapsedRealtime()
@@ -4808,10 +5031,7 @@ index 0000000..0b2e612
 +    }
 +  }
 +
-+  override fun onCreate(): Boolean {
-+    TegraVp9.prepare(requireNotNull(context))
-+    return true
-+  }
++  override fun onCreate(): Boolean = true
 +  override fun getType(uri: Uri): String? = null
 +  override fun insert(uri: Uri, values: ContentValues?): Uri? = null
 +  override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
@@ -4821,10 +5041,10 @@ index 0000000..0b2e612
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/LiveHdr.kt b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
 new file mode 100644
-index 0000000..4fab009
+index 0000000..867b615
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/LiveHdr.kt
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,358 @@
 +package app.hdrtube.yt
 +
 +import android.net.Uri
@@ -4988,10 +5208,12 @@ index 0000000..4fab009
 +
 +  companion object {
 +    /** Prefer the numbered WebM track. YouTube can omit HDR variants from the HLS master. */
-+    fun resolveEmbedded(video: VideoDetails, codecPref: CodecPreference): LiveHdr? {
++    fun resolveEmbedded(video: VideoDetails, codecPref: CodecPreference,
++                        onTrack: ((AdaptiveFormat) -> Unit)? = null): LiveHdr? {
 +      if (!video.isLive) return null
 +      val webm = LiveWebm.select(video.formats, codecPref)
 +      if (webm != null) {
++        onTrack?.invoke(webm)
 +        val window = LiveWebm.resolve(webm)
 +        if (window != null) {
 +          val item = MediaItem.fromUri("https://www.youtube.com/watch?v=${video.id}")
@@ -5008,12 +5230,14 @@ index 0000000..4fab009
 +
 +    // A recording can expose the same VP9 track in an HLS playlist even when
 +    // its large indexed DASH fragments fail to load. Only switch transport.
-+    internal fun resolveRecording(video: VideoDetails, pref: CodecPreference): LiveHdr? {
++    internal fun resolveRecording(video: VideoDetails, pref: CodecPreference,
++                                  onTrack: ((AdaptiveFormat) -> Unit)? = null): LiveHdr? {
 +      val url = video.hlsManifestUrl ?: return null
 +      if (video.isLive || (pref != CodecPreference.VP9_ONLY && pref != CodecPreference.VP9_FIRST)) return null
 +      val top = video.hdrVideo.filter { it.width == 3840 && it.height == 2160 }
 +      val track = top.filter { it.codec == VideoCodec.VP9 }.maxByOrNull { it.fps } ?: return null
 +      if (track.fps != 60 || top.any { it.fps > track.fps }) return null
++      onTrack?.invoke(track)
 +      val recording = load(url, 2) { uri, text -> parseRecording(uri, text, track) } ?: return null
 +      return load(recording.child?.toString() ?: return null, 3) { _, text ->
 +        recording.withSegments(text)
@@ -5717,6 +5941,64 @@ index 011d51d..1445f38 100644
        )
      } catch (e: Exception) {
        null
+diff --git a/app/src/test/java/app/hdrtube/DecoderStartupTest.kt b/app/src/test/java/app/hdrtube/DecoderStartupTest.kt
+new file mode 100644
+index 0000000..1675278
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/DecoderStartupTest.kt
+@@ -0,0 +1,52 @@
++package app.hdrtube
++
++import app.hdrtube.decoder.DecoderStartup
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import org.junit.Assert.*
++import org.junit.Test
++
++class DecoderStartupTest {
++  @Test fun oneOpenAndOneOwner() {
++    val calls = AtomicInteger()
++    val closed = AtomicInteger()
++    val warm = DecoderStartup({ calls.incrementAndGet() }, { closed.incrementAndGet() })
++    warm.start()
++    warm.start()
++    assertEquals(1, warm.claim())
++    warm.discard()
++    assertEquals(0, closed.get())
++    assertEquals(2, warm.claim()) // fresh decoder after a later format change
++  }
++
++  @Test fun releaseDuringPreparationReturnsBeforeCompletionAndRetiresTheDecoder() {
++    val started = CountDownLatch(1)
++    val finish = CountDownLatch(1)
++    val closed = CountDownLatch(1)
++    val count = AtomicInteger()
++    val warm = DecoderStartup({
++      started.countDown()
++      if (finish.await(3, TimeUnit.SECONDS)) "decoder" else null
++    }, {
++      assertEquals("decoder", it)
++      count.incrementAndGet()
++      closed.countDown()
++    })
++    warm.start()
++    assertTrue(started.await(3, TimeUnit.SECONDS))
++    warm.discard()
++    warm.discard()
++    assertEquals(0, count.get())
++    finish.countDown()
++    assertTrue(closed.await(3, TimeUnit.SECONDS))
++    assertEquals(1, count.get())
++  }
++
++  @Test fun unavailableGpuCompletesTheClaimSoTheDecoderCanFallBack() {
++    val warm = DecoderStartup<Int>({ error("not available") }, { fail("no handle") })
++    warm.start()
++    assertNull(warm.claim())
++    warm.discard()
++  }
++}
 diff --git a/app/src/test/java/app/hdrtube/DirectStreamTest.kt b/app/src/test/java/app/hdrtube/DirectStreamTest.kt
 new file mode 100644
 index 0000000..9d88376
@@ -5789,15 +6071,16 @@ index 0000000..9d88376
 +}
 diff --git a/app/src/test/java/app/hdrtube/DirectVp9Test.kt b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
 new file mode 100644
-index 0000000..0652f36
+index 0000000..08b7bbd
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,242 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
 +import android.os.Binder
 +import android.os.Bundle
++import android.os.Handler
 +import android.os.IBinder
 +import android.os.Parcel
 +import android.os.SharedMemory
@@ -5814,6 +6097,8 @@ index 0000000..0652f36
 +import org.junit.Test
 +import org.junit.runner.RunWith
 +import org.robolectric.RobolectricTestRunner
++import org.robolectric.shadows.ShadowSystemClock
++import java.time.Duration
 +import org.robolectric.annotation.Config
 +import org.robolectric.annotation.Implementation
 +import org.robolectric.annotation.Implements
@@ -5870,7 +6155,7 @@ index 0000000..0652f36
 +    }
 +  }
 +
-+  @Test fun restartDiscardsOldOutputAndKeepsNewOutputOnTheCobaltClock() {
++  private class Endpoint : AutoCloseable {
 +    val events = LinkedBlockingQueue<String>()
 +    val texture = SurfaceTexture(0)
 +    val target = Surface(texture)
@@ -5892,8 +6177,10 @@ index 0000000..0652f36
 +        return true
 +      }
 +    }
-+    assertTrue("Surface must be valid", target.isValid)
-+    assertEquals(DirectStream.RING, shared.size)
++    init {
++      assertTrue("Surface must be valid", target.isValid)
++      assertEquals(DirectStream.RING, shared.size)
++    }
 +    val endpoint = requireNotNull(DirectVp9.open(Bundle().apply {
 +      putParcelable("memory", shared)
 +      putParcelable("surface", target)
@@ -5912,25 +6199,97 @@ index 0000000..0652f36
 +      } finally { data.recycle() }
 +    }
 +    fun expect(value: String) = assertEquals(value, events.poll(2,TimeUnit.SECONDS))
++    fun barrier(name: String) {
++      val handler = DirectVp9::class.java.getDeclaredField(name).let {
++        it.isAccessible = true
++        it.get(endpoint) as Handler
++      }
++      val ran = CountDownLatch(1)
++      assertTrue(handler.post { ran.countDown() })
++      assertTrue(ran.await(2, TimeUnit.SECONDS))
++    }
 +    fun start(gen: Int) {
 +      command(1,gen)
 +      repeat(8) { expect("$gen input $it") }
 +    }
-+    fun queue(gen: Int, slot: Int, pts: Long, id: Int) {
++    fun input(gen: Int, slot: Int, pts: Long, first: Boolean) {
 +      bytes.position(DirectStream.position(slot, 3, 9))
 +      for (n in intArrayOf(0x92,0x49,0x83,0x42,0x50,0x77,0xf8,0x43,0x7b)) bytes.put(n.toByte())
 +      command(2,gen) { writeInt(slot); writeInt(3); writeInt(9); writeLong(pts); writeInt(1) }
-+      if (id < 2) expect("$gen format 3840x2160")
++      if (first) expect("$gen format 3840x2160")
 +      expect("$gen input $slot")
-+      if (id == 0) {
-+        // A cold display pipeline is still opening. A config packet
-+        // proves that decode kept working before any output was advertised.
-+        command(2,gen) { writeInt(6); writeInt(0); writeInt(0); writeLong(0); writeInt(2) }
-+        try { expect("$gen input 6") } finally { Gpu.outputReady.countDown() }
-+      }
-+      expect("$gen out $id $pts")
 +    }
-+    try {
++    fun drain() {
++      barrier("decoder")
++      barrier("display")
++    }
++    override fun close() {
++      Gpu.outputReady.countDown()
++      command(5,0)
++      SharedMemory.unmap(bytes)
++      texture.release()
++      assertTrue(Gpu.close.await(2, TimeUnit.SECONDS))
++    }
++  }
++
++  @Test fun eightPicturesAreAnnouncedInOrderOnlyAfterTheLastOneIsReady() {
++    Endpoint().use { ep ->
++      ep.start(1)
++      Gpu.outputReady.countDown()
++      repeat(8) { i ->
++        ep.input(1, i, 100L+i, i == 0)
++        ep.drain()
++        if (i < 7) assertNull(ep.events.poll())
++      }
++      repeat(8) { i -> ep.expect("1 out $i ${100L+i}") }
++      ShadowSystemClock.advanceBy(Duration.ofMillis(400))
++      ep.drain()
++      assertNull(ep.events.poll())
++    }
++  }
++
++  @Test fun flushRevokesOldPrerollAndAShortStreamDrainsBeforeTheTimer() {
++    Endpoint().use { ep ->
++      ep.start(1)
++      Gpu.outputReady.countDown()
++      ep.input(1, 0, 100L, true)
++      ep.drain()
++      ep.command(4,1)
++      ep.start(2)
++      ep.input(2, 2, 200L, true)
++      ep.drain()
++      assertNull(ep.events.poll())
++      ep.command(2,2) { writeInt(3); writeInt(0); writeInt(0); writeLong(0); writeInt(4) }
++      ep.expect("2 out 1 200")
++      ep.expect("2 out 2 0")
++      ShadowSystemClock.advanceBy(Duration.ofMillis(400))
++      ep.drain()
++      assertNull(ep.events.poll())
++    }
++  }
++
++  @Test fun restartDiscardsOldOutputAndKeepsNewOutputOnTheCobaltClock() {
++    Endpoint().use { with(it) {
++      fun queue(gen: Int, slot: Int, pts: Long, id: Int) {
++        input(gen, slot, pts, id < 2)
++        if (id == 0) {
++          // A cold display pipeline is still opening. A config packet
++          // proves that decode kept working before any output was advertised.
++          command(2,gen) { writeInt(6); writeInt(0); writeInt(0); writeLong(0); writeInt(2) }
++          try { expect("$gen input 6") } finally { Gpu.outputReady.countDown() }
++        }
++        if (id < 2) {
++          // The fake input pauses on one frame. Complete all work scheduled
++          // so far, then advance the test clock through the preroll timeout.
++          drain()
++          assertNull(events.poll())
++          ShadowSystemClock.advanceBy(Duration.ofMillis(259))
++          barrier("display")
++          assertNull(events.poll())
++          ShadowSystemClock.advanceBy(Duration.ofMillis(1))
++        }
++        expect("$gen out $id $pts")
++      }
 +      start(1)
 +      queue(1,7,100,0)
 +      assertTrue(Gpu.firstStage.await(2, TimeUnit.SECONDS))
@@ -5951,12 +6310,7 @@ index 0000000..0652f36
 +      command(3,2) { writeInt(4); writeLong(-1) }
 +      command(3,2) { writeInt(3); writeLong(350011666L) }
 +      expect("2 presented 400")
-+    } finally {
-+      command(5,2)
-+      SharedMemory.unmap(bytes)
-+      texture.release()
-+    }
-+    assertTrue(Gpu.close.await(2, TimeUnit.SECONDS))
++    } }
 +    assertEquals(listOf("open 3840x2160","cancel 100","release 100","show 200 at 316678333","release 200",
 +      "cancel 300","release 300","show 400 at 350011666","release 400","close"),
 +      Gpu.events.filterNot { it == "flush" })
@@ -5965,10 +6319,10 @@ index 0000000..0652f36
 +}
 diff --git a/app/src/test/java/app/hdrtube/LiveHdrTest.kt b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
 new file mode 100644
-index 0000000..e77edf9
+index 0000000..ee1e593
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,715 @@
 +package app.hdrtube
 +
 +import android.net.Uri
@@ -6072,6 +6426,42 @@ index 0000000..e77edf9
 +    approxDurationMs = 0, isHdr = true, audioSampleRate = 0, audioChannels = 0,
 +    audioIsDefault = true, audioTrackName = null, isDrc = false, transfer = 16, targetDurationSec = 5,
 +  )
++
++  @Test fun onlyConfirmedPqOnTheHdrPathCanStartGpuPreparation() {
++    fun allowed(track: AdaptiveFormat = webm, infoOnly: Boolean = false) =
++      app.hdrtube.yt.HdrProbe.canPrepare(track, infoOnly)
++    assertTrue(allowed())
++    assertTrue(allowed(webm.copy(transfer = -1)))
++    assertFalse(allowed(infoOnly = true))
++    assertFalse(allowed(webm.copy(isHdr = false)))
++    assertFalse(allowed(webm.copy(transfer = 18)))
++    assertFalse(allowed(webm.copy(codecs = "vp09.02.51.10")))
++    assertFalse(allowed(webm.copy(codecs = "vp09.00.51.08.01.01.01.01.00")))
++    assertFalse(allowed(webm.copy(mimeType = "audio/webm")))
++    assertFalse(allowed(webm.copy(width = 1280)))
++  }
++
++  @Test fun shortsOnlyUseRealIndexedHdrAndKeepNativeDimensions() {
++    val hd = webm.copy(width = 1080, height = 1920, targetDurationSec = 0,
++      initStart = 0, initEnd = 10, indexStart = 11, indexEnd = 50)
++    val qhd = hd.copy(width = 1440, height = 2560)
++    val uhd = hd.copy(width = 2160, height = 3840)
++    val stock = hd.copy(isHdr = false, width = 3840, height = 2160)
++    val movie = stock.copy(isHdr = true)
++    val details = VideoDetails("abcdefghijk", "", "", 15L, false, null, listOf(stock, hd, qhd))
++    fun select(v: VideoDetails, short: Boolean = true) =
++      app.hdrtube.yt.HdrProbe.recordingTrack(v, 2160, short)
++    assertEquals(qhd, select(details))
++    assertEquals(uhd, select(details.copy(formats = listOf(qhd, uhd, hd))))
++    assertEquals(hd, select(details.copy(formats = listOf(hd, stock))))
++    assertNull(select(details.copy(formats = listOf(stock, webm))))
++    assertNull(select(details.copy(isLive = true)))
++    assertNull(select(details, false))
++    assertNull(select(details.copy(formats = listOf(uhd)), false))
++    assertEquals(movie, select(details.copy(formats = listOf(hd, movie)), false))
++    assertNull(select(details.copy(formats = listOf(uhd.copy(codecs = "avc1.640033")))))
++    assertNull(select(details.copy(formats = listOf(uhd.copy(height = Int.MAX_VALUE)))))
++  }
 +
 +  @Test fun recordingPinsOnlyMatchingVideoAtFullRate() {
 +    val track = webm.copy(width = 3840, height = 2160, fps = 60, targetDurationSec = 0,
@@ -6774,12 +7164,75 @@ index 0000000..960dd20
 +    assertFalse(path.exists())
 +  }
 +}
+diff --git a/app/src/test/java/app/hdrtube/ShaderWarmupTest.kt b/app/src/test/java/app/hdrtube/ShaderWarmupTest.kt
+new file mode 100644
+index 0000000..4020c0f
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/ShaderWarmupTest.kt
+@@ -0,0 +1,57 @@
++package app.hdrtube
++
++import app.hdrtube.decoder.ShaderWarmup
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.FutureTask
++import java.util.concurrent.TimeUnit
++import org.junit.Assert.*
++import org.junit.Test
++
++class ShaderWarmupTest {
++  @Test fun setupReservesCacheBeforeWorkerRunsAndDoesNotWaitForDiskWrite() {
++    val gate = ShaderWarmup()
++    assertFalse(gate.await(0))
++    assertTrue(gate.begin())
++    assertFalse(gate.begin())
++    assertFalse(gate.verified)
++    assertFalse(gate.await(0))
++    val upload = CountDownLatch(1)
++    val release = CountDownLatch(1)
++    val data = byteArrayOf(7)
++    val work = FutureTask {
++      gate.build {
++        upload.countDown()
++        check(release.await(2, TimeUnit.SECONDS))
++        data
++      }
++    }
++    Thread(work).start()
++    assertTrue(upload.await(2, TimeUnit.SECONDS))
++    assertFalse(gate.await(0))
++    release.countDown()
++    assertTrue(gate.await(2000))
++    assertTrue(gate.verified)
++    assertSame(data, work.get(2, TimeUnit.SECONDS))
++    assertTrue(gate.await(0))
++    assertFalse(gate.begin())
++  }
++
++  @Test fun unavailableCacheAndPreparationFailureReleaseTheDecoder() {
++    for (mode in 0..2) {
++      val gate = ShaderWarmup()
++      assertTrue(gate.begin())
++      val result = runCatching {
++        gate.build {
++          when (mode) {
++            0 -> null
++            1 -> byteArrayOf()
++            else -> error("setup failed")
++          }
++        }
++      }
++      assertEquals(mode == 2, result.isFailure)
++      assertTrue(gate.await(0))
++      assertFalse(gate.verified)
++    }
++  }
++}
 diff --git a/app/src/test/java/app/hdrtube/StartupTimingTest.kt b/app/src/test/java/app/hdrtube/StartupTimingTest.kt
 new file mode 100644
-index 0000000..16f28b4
+index 0000000..84fe2d6
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/StartupTimingTest.kt
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,485 @@
 +package app.hdrtube
 +
 +import app.hdrtube.decoder.keepLatestPicture
@@ -7046,6 +7499,35 @@ index 0000000..16f28b4
 +    continuous: Boolean = true,
 +  ) = retryAt(20000L, drift, duration, rate, continuous)
 +
++  @Test fun indexedPrerollIsBoundedAndOrientationIndependent() {
++    assertEquals(470L, VodHandoff.indexedStart(0, 1f, 3840, 2160))
++    assertEquals(485L, VodHandoff.indexedStart(15, 1f, 2160, 3840))
++    assertEquals(250L, VodHandoff.indexedStart(0, 1f, 1440, 2560))
++    assertEquals(250L, VodHandoff.indexedStart(0, 1f, 1080, 1080))
++    assertNull(VodHandoff.indexedStart(-1, 1f, 3840, 2160))
++    assertNull(VodHandoff.indexedStart(2001, 1f, 3840, 2160))
++    assertNull(VodHandoff.indexedStart(20, Float.NaN, 3840, 2160))
++    assertNull(VodHandoff.indexedStart(20, 1.5f, 3840, 2160))
++  }
++
++  @Test fun aColdIndexedStartCanCatchUpWithoutASecondSeek() {
++    val timing = VodStartupTiming()
++    timing.preroll(null, indexedStart = true)
++    timing.buffering(1000)
++    timing.ready(2000, 556)
++    assertNull(timing.tick(drift = 556))
++    assertTrue(timing.catchingUp(2030, 500, 550))
++    assertTrue(timing.catchingUp(2350, 40, 230))
++    assertFalse(timing.catchingUp(2680, 25, 40))
++    assertFalse(timing.catchingUp(2700, 320, 230))
++    val late = VodStartupTiming()
++    late.preroll(null, indexedStart = true)
++    late.buffering(1000)
++    late.ready(2000, 610)
++    assertEquals(26200L, late.tick(drift = 610))
++    assertNull(late.tick(drift = 610))
++  }
++
 +  @Test fun slowPrefixAndDashShareOnePlayingDeadline() {
 +    val timing = VodStartupTiming()
 +    assertFalse(timing.expired(1000, true, false))
@@ -7238,10 +7720,10 @@ index 0000000..16f28b4
 +}
 diff --git a/app/src/test/java/app/hdrtube/TegraVp9Test.kt b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
 new file mode 100644
-index 0000000..66cb956
+index 0000000..55fa4d9
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,212 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
@@ -7274,6 +7756,16 @@ index 0000000..66cb956
 +class TegraVp9Test {
 +  private val pq = "vp09.02.51.10.01.09.16.09.00"
 +  private val source = TegraVp9.Source.selected(3840, 2160, pq)!!
++
++  @Test fun verticalPqRetainsEncodedSizeAndRequiresAnExactPictureMatch() {
++    for ((width, height) in listOf(2160 to 3840, 1440 to 2560, 1080 to 1920, 720 to 1280, 1080 to 1080)) {
++      val selected = requireNotNull(TegraVp9.Source.selected(width, height, pq))
++      assertEquals(if (height == 3840) 10 else 8, selected.outputBuffers)
++      assertTrue(selected.matchesPicture(intArrayOf(width, height, 10, 9, 16, 9, 0)))
++      assertFalse(selected.matchesPicture(intArrayOf(width, height, 8, 9, 16, 9, 0)))
++      assertNull(TegraVp9.Source.selected(width, height, pq.replace(".16.", ".01.")))
++    }
++  }
 +
 +  @Test fun onlyKnownLimitedRangePqTracksUseVulkan() {
 +    assertEquals(10, source.outputBuffers)
@@ -7446,10 +7938,10 @@ index 0000000..66cb956
 +}
 diff --git a/app/src/test/java/app/hdrtube/VideoDeadlineTest.kt b/app/src/test/java/app/hdrtube/VideoDeadlineTest.kt
 new file mode 100644
-index 0000000..b764393
+index 0000000..be3f786
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/VideoDeadlineTest.kt
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,69 @@
 +package app.hdrtube
 +
 +import app.hdrtube.decoder.VideoDeadline
@@ -7472,7 +7964,12 @@ index 0000000..b764393
 +    clock.sample(10_000, 1f, true, start)
 +    assertEquals(false, clock.canQueue(9_999_999, start))
 +    assertEquals(true, clock.canQueue(10_076_000, start))
-+    assertEquals(false, clock.canQueue(10_076_001, start))
++    assertEquals(true, clock.canQueue(10_087_000, start))
++    assertEquals(false, clock.canQueue(10_087_001, start))
++    assertEquals(174_000L, VideoDeadline.MAX_EARLY_US)
++    // The wider submission window never moves the actual target.
++    assertEquals(start + 87_000_000L, clock.target(10_087_000, start))
++    assertEquals(6, VideoDeadline.PENDING_FRAMES)
 +    assertEquals(false, clock.canQueue(10_400_000, start))
 +    assertEquals(false, clock.canQueue(11_558_000, start+1_500_000_000))
 +    clock.sample(10_000, 1f, false, start)

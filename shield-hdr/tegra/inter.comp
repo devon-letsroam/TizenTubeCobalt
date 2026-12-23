@@ -6,7 +6,9 @@
 #ifndef TILE
 #define TILE 16
 #endif
-#if TILE == 16
+#if TILE==16 && defined(DIRECT_INTER)
+#define LANES 64
+#elif TILE == 16
 #define LANES (TILE*(TILE+8)/4)
 #else
 #define LANES 32
@@ -122,11 +124,8 @@ void neighbors(sampler2D src, vec2 p, out vec4 a, out vec4 mid, out vec4 e) {
     mid=vec4(0);
 #endif
 }
-// Precomputed commands already include the gather-center offset.
-ivec4 interior(int index, ivec2 origin, int cx, int cy, int lane) {
-    if (cy==0 && lane>=W*W) return ivec4(0);
-    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
-    ivec2 p=origin+2*ivec2(lane%W,lane/W);
+// Precomputed source coordinates already include the gather center.
+vec4 sourcePair(int index,ivec2 p,int cx,vec2 invSize) {
     vec4 a;
     if (cx!=0) {
         vec2 uv=vec2(p+ivec2(4,0))*invSize;
@@ -136,17 +135,138 @@ ivec4 interior(int index, ivec2 origin, int cx, int cy, int lane) {
         else neighbors(ref2,uv,a,mid,e);
         a=horizontal(a,mid,e,cx*4);
     } else a=gatherAt(index,vec2(p)*invSize).wzxy*65535.0+0.5;
-    if (cy==0) return ivec4(a);
-    a=floor(a);
-#if TILE==16
-    // The three subgroups share the same precomputed motion record.
-    // Uniform cy keeps the whole workgroup together at this barrier.
-    tmp[lane]=a;
-    barrier();
-    if (lane>=W*W) return ivec4(0);
-#endif
-    return ivec4(down(a,lane,cy*4));
+    return a;
 }
+
+#if TILE==16
+// One normalized point covers the upper two eight-row spans. The
+// additional span is read only when vertical interpolation requires it.
+void gatherRows16(sampler2D tex,vec2 uv,vec2 uvEnd,bool fy,
+             out vec4 a,out vec4 m,out vec4 e) {
+    a=textureGatherOffset(tex,uv,ivec2(0,-4)).wzxy;
+    m=textureGatherOffset(tex,uv,ivec2(0, 4)).wzxy;
+    if (fy) e=textureGather(tex,uvEnd).wzxy;
+}
+void gatherEnds16(sampler2D tex,vec2 uv,vec2 uvEnd,bool fy,
+              out vec4 a,out vec4 m,out vec4 e,
+              out vec4 b,out vec4 n,out vec4 f) {
+    a=textureGatherOffset(tex,uv,ivec2(-4,-4)).wzxy;
+    b=textureGatherOffset(tex,uv,ivec2( 4,-4)).wzxy;
+    m=textureGatherOffset(tex,uv,ivec2(-4, 4)).wzxy;
+    n=textureGatherOffset(tex,uv,ivec2( 4, 4)).wzxy;
+    if (fy) {
+        e=textureGatherOffset(tex,uvEnd,ivec2(-4,0)).wzxy;
+        f=textureGatherOffset(tex,uvEnd,ivec2( 4,0)).wzxy;
+    }
+}
+void span16(int refA,ivec2 p,int cx,int cy,vec2 invSize,
+            out vec4 a,out vec4 m,out vec4 e) {
+    bool fy=cy!=0;
+    int u=p.x+(cx!=0?4:0);
+    vec2 uv=vec2(u,p.y+4)*invSize;
+    vec2 last=vec2(u,p.y+16)*invSize;
+    if (cx!=0) {
+        vec4 b,n,f;
+        if (refA==0) gatherEnds16(ref0,uv,last,fy,a,m,e,b,n,f);
+        else if (refA==1) gatherEnds16(ref1,uv,last,fy,a,m,e,b,n,f);
+        else gatherEnds16(ref2,uv,last,fy,a,m,e,b,n,f);
+        a=horizontal(a,vec4(0),b,cx*4);
+        m=horizontal(m,vec4(0),n,cx*4);
+        if (fy) e=horizontal(e,vec4(0),f,cx*4);
+    } else {
+        if (refA==0) gatherRows16(ref0,uv,last,fy,a,m,e);
+        else if (refA==1) gatherRows16(ref1,uv,last,fy,a,m,e);
+        else gatherRows16(ref2,uv,last,fy,a,m,e);
+        a=a*65535.0+0.5;
+        m=m*65535.0+0.5;
+        if (fy) e=e*65535.0+0.5;
+    }
+}
+ivec4 fourRows(vec4 a,vec4 e,int k) {
+    uint lane=gl_SubgroupInvocationID;
+    vec4 b=subgroupShuffle(lane<8u?e:a,(lane+8u)&31u);
+    vec4 c=subgroupShuffleXor(lane<16u?e:a,16u);
+    vec4 d=subgroupShuffle(lane<24u?e:a,(lane+24u)&31u);
+    return ivec4(filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
+                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false));
+}
+ivec4 stationaryPair(int refA,int refB,ivec2 p,vec2 invSize) {
+    vec2 uv=vec2(p)*invSize;
+    ivec4 a=ivec4(gatherAt(refA,uv)*65535.0+0.5);
+    ivec4 b=ivec4(gatherAt(refB,uv)*65535.0+0.5);
+    return ((a+b+1)>>1).wzxy;
+}
+#else
+// The top and bottom row pairs are eight source rows apart. A 4x4
+// prediction also needs the middle pair and a center gather on each
+// row because only two horizontal lanes cooperate instead of four.
+void bothRows(sampler2D tex,vec2 uv,bool fx,
+              out vec4 topLeft,out vec4 topRight,out vec4 midLeft,out vec4 midRight,
+              out vec4 lowLeft,out vec4 lowRight,out vec4 topCenter,out vec4 lowCenter,
+              out vec4 midCenter) {
+    if (fx) {
+        topLeft=textureGatherOffset(tex,uv,ivec2(-4,-4)).wzxy;
+        topRight=textureGatherOffset(tex,uv,ivec2( 4,-4)).wzxy;
+        lowLeft=textureGatherOffset(tex,uv,ivec2(-4, 4)).wzxy;
+        lowRight=textureGatherOffset(tex,uv,ivec2( 4, 4)).wzxy;
+#if TILE==4
+        midLeft=textureGatherOffset(tex,uv,ivec2(-4, 0)).wzxy;
+        midRight=textureGatherOffset(tex,uv,ivec2( 4, 0)).wzxy;
+        topCenter=textureGatherOffset(tex,uv,ivec2( 0,-4)).wzxy;
+        lowCenter=textureGatherOffset(tex,uv,ivec2( 0, 4)).wzxy;
+        midCenter=textureGather(tex,uv).wzxy;
+#else
+        topCenter=lowCenter=vec4(0);
+#endif
+    } else {
+        topLeft=textureGatherOffset(tex,uv,ivec2(0,-4)).wzxy;
+        lowLeft=textureGatherOffset(tex,uv,ivec2(0, 4)).wzxy;
+#if TILE==4
+        midLeft=textureGather(tex,uv).wzxy;
+#endif
+    }
+}
+ivec4 interior(int index,ivec2 origin,int cx,int cy,int lane) {
+    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
+    ivec2 p=origin+2*ivec2(lane%W,lane/W);
+    if (cy==0) return ivec4(sourcePair(index,p,cx,invSize));
+    vec4 a,topRight,middle,midRight,e,lowRight,topCenter,lowCenter,midCenter;
+    bool fx=cx!=0;
+    vec2 uv=vec2(p+ivec2(fx?4:0,4))*invSize;
+    if (index==0) bothRows(ref0,uv,fx,a,topRight,middle,midRight,e,lowRight,
+                          topCenter,lowCenter,midCenter);
+    else if (index==1) bothRows(ref1,uv,fx,a,topRight,middle,midRight,e,lowRight,
+                          topCenter,lowCenter,midCenter);
+    else bothRows(ref2,uv,fx,a,topRight,middle,midRight,e,lowRight,
+                          topCenter,lowCenter,midCenter);
+    if (fx) {
+        a=floor(horizontal(a,topCenter,topRight,cx*4));
+        e=floor(horizontal(e,lowCenter,lowRight,cx*4));
+#if TILE==4
+        middle=floor(horizontal(middle,midCenter,midRight,cx*4));
+#endif
+    } else {
+        a=floor(a*65535.0+0.5);
+        e=floor(e*65535.0+0.5);
+#if TILE==4
+        middle=floor(middle*65535.0+0.5);
+#endif
+    }
+#if TILE==4
+    // All shuffles stay inside the four or sixteen lanes of this job.
+    vec4 c=middle;
+    vec4 b=subgroupShuffleXor(lane<2?c:a,2u);
+    vec4 d=subgroupShuffleXor(lane<2?e:c,2u);
+#else
+    uint src=gl_SubgroupInvocationID&~15u;
+    vec4 b=subgroupShuffle(lane<4?e:a,src|((uint(lane)+4u)&15u));
+    vec4 c=subgroupShuffleXor(lane<8?e:a,8u);
+    vec4 d=subgroupShuffle(lane<12?e:a,src|((uint(lane)+12u)&15u));
+#endif
+    return ivec4(filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
+                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),cy*4,false));
+}
+#endif
 #endif
 
 ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high, bool uv, int lane) {
@@ -176,10 +296,52 @@ ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high,
     return ivec4(down(a,lane,(kernel*16+phase.y)*8));
 }
 
+void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value);
+#if defined(DIRECT_INTER) && TILE==16
+// The warp spans sixteen columns and eight rows. Each lane owns an upper
+// and lower 2x2 quad of the same 16x16 prediction. The center eight rows
+// supply both filters, so all 96 source quads are processed exactly once.
+void main() {
+    int lane=int(gl_SubgroupInvocationID);
+    int job=int(gl_WorkGroupID.x)*(LANES/32)+int(gl_SubgroupID);
+    if (job>=count) return;
+    uvec4 cmd=block[first/4+job];
+    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
+    ivec2 delta=2*ivec2(lane%W,lane/W);
+    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
+    int refA=int((cmd.x>>25)&3u),refB=int((cmd.x>>27)&3u);
+    ivec4 top,bottom;
+    if (refB!=3) {
+        top=stationaryPair(refA,refB,pos+1+delta,invSize);
+        bottom=stationaryPair(refA,refB,pos+1+delta+ivec2(0,8),invSize);
+    } else {
+        ivec2 p=ivec2(cmd.y&65535u,cmd.y>>16)+delta;
+        int cx=int(cmd.z&255u),cy=int(cmd.z>>8);
+        vec4 a,m,e;
+        span16(refA,p,cx,cy,invSize,a,m,e);
+        if (cy!=0) {
+            a=floor(a); m=floor(m); e=floor(e);
+            top=fourRows(a,m,cy*4);
+            bottom=fourRows(m,e,cy*4);
+        } else {
+            top=ivec4(a);
+            bottom=ivec4(m);
+        }
+    }
+    writePrediction(lane,pos,delta,cmd.w,top);
+    writePrediction(lane,pos,delta+ivec2(0,8),cmd.w,bottom);
+}
+#else
 void main() {
     int job=int(gl_WorkGroupID.x);
     int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
-#if TILE==4
+#ifdef DIRECT_INTER
+    // Each complete set of lanes owns a single motion record,
+    // including at the end of a dynamic uniform window.
+    job=job*(32/(W*W))+lane/(W*W);
+    lane&=(W*W-1);
+    if (job>=count) return;
+#elif TILE==4
     // Two 4x4 jobs per warp. Each half has four output lanes and
     // eight helper lanes covering the extra four two-row inputs.
     job=2*job+(lane>>4);
@@ -189,21 +351,11 @@ void main() {
     int i=first+4*job;
     uvec4 cmd=block[i/4];
     uint a=cmd.x,r=cmd.w;
-    ivec2 pos = ivec2(a&4095u, (a>>12)&4095u);
-    int kernel = int(a>>28);
-    int refA = int((a>>24)&3u), refB = int((a>>26)&3u);
+    ivec2 pos = ivec2(a&4095u, (a>>12)&8191u);
+    int kernel = int(a>>29);
+    int refA = int((a>>25)&3u), refB = int((a>>27)&3u);
     ivec4 value;
 #ifdef DIRECT_INTER
-#if TILE==16
-    if (refB!=3) {
-        if (lane>=W*W) return;
-        vec2 invSize=intBitsToFloat(ivec2(p1,p2));
-        vec2 p=vec2(pos+1+2*ivec2(lane%W,lane/W))*invSize;
-        ivec4 a0=ivec4(gatherAt(refA,p)*65535.0+0.5);
-        ivec4 a1=ivec4(gatherAt(refB,p)*65535.0+0.5);
-        value=((a0+a1+1)>>1).wzxy;
-    } else
-#endif
     {
         ivec2 origin=ivec2(cmd.y&65535u,cmd.y>>16);
         value=interior(refA,origin,int(cmd.z&255u),int(cmd.z>>8),lane);
@@ -228,6 +380,11 @@ void main() {
 
     if (lane>=W*W) return;
     ivec2 delta=2*ivec2(lane%W,lane/W);
+    writePrediction(lane,pos,delta,r,value);
+}
+#endif
+
+void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value) {
     if (r!=0) {
         int stride=int((r>>24)&127u), n=int(r&0xffffffu);
         int loc=delta.y*stride+delta.x;

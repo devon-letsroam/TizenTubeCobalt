@@ -14,7 +14,10 @@ struct WaveFilters {
     // A superblock has 8 Y, 4 U and 4 V strips per axis. Each
     // strip can produce at most two commands, one word per command.
     static constexpr int wordsPerSb=64;
-    static constexpr int maxPasses=256;
+    // A byte contains the local dependency rank. Tall pictures can
+    // use two groups of rows, with a GPU barrier before the second.
+    static constexpr int localPasses=256;
+    static constexpr int maxPasses=2*localPasses;
     // An extra job only pays off across a long dependency chain.
     static constexpr int splitGap=8;
     struct UV { uint32_t u,v; };
@@ -22,7 +25,7 @@ struct WaveFilters {
     // modify a shared cache line. Merge the same order after the join.
     template<typename T> struct alignas(64) Group {
         std::vector<T> jobs[maxPasses][2];
-        int passes=0;
+        int passes=0, base=0;
     };
     Group<uint32_t> y;
     Group<UV> uv;
@@ -33,9 +36,11 @@ struct WaveFilters {
     template<int ss> void emit(int pass, unsigned pos, int i, bool horizontal, unsigned skip=0) {
         uint32_t code=pos | ((i>>ss)<<12) | (ss<<15) | (unsigned(horizontal)<<16) | (skip<<18);
         if (ss) {
+            pass+=uv.base;
             uv.jobs[pass][horizontal].push_back({code,code|(1u<<17)});
             uv.passes=std::max(uv.passes,pass+1);
         } else {
+            pass+=y.base;
             y.jobs[pass][horizontal].push_back(code);
             y.passes=std::max(y.passes,pass+1);
         }
@@ -49,13 +54,13 @@ struct WaveFilters {
         return vget_lane_u64(vreinterpret_u64_u8(v),0);
     }
 
-    template<int ss> void plane(const uint32_t *m,int cols,int rows) {
+    template<int ss> void band(const uint32_t *m,int cols,int firstRow,int rows) {
         constexpr int step=1<<ss;
         constexpr unsigned last=1u<<(8-step);
         constexpr unsigned valid=ss?0x55u:0xffu;
         uint8x8_t above[64]{};
         const auto zero=vdup_n_u8(0);
-        for(int by=0;by<rows;++by) {
+        for(int by=firstRow;by<rows;++by) {
             uint64_t left=0;
             for(int bx=0;bx<cols;++bx,m+=48) {
                 auto a=vorrq_u32(vld1q_u32(m),vld1q_u32(m+4));
@@ -155,8 +160,23 @@ struct WaveFilters {
         }
     }
 
+    template<int ss> void plane(const uint32_t *m,int cols,int rows) {
+        int& base=ss?uv.base:y.base;
+        base=0;
+        if (2*(cols+2*(rows-1))<=localPasses) {
+            band<ss>(m,cols,0,rows);
+            return;
+        }
+        // Keep absolute block indices. The first horizontal edge of
+        // the second band must still filter the previous band's pixels.
+        int first=rows/2;
+        band<ss>(m,cols,0,first);
+        base=ss?uv.passes:y.passes;
+        band<ss>(m+first*cols*48,cols,first,rows);
+    }
+
     static bool supports(int cols,int rows) {
-        return cols<=64 && 2*(cols+2*(rows-1))<=maxPasses;
+        return cols<=64 && rows<=64 && 2*(cols+2*((rows+1)/2-1))<=localPasses;
     }
 
     int finish(uint32_t *dst) {

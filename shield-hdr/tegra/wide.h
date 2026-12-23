@@ -36,7 +36,7 @@ private:
     template<bool seam>
     int scan(uint32_t *base, int w, int h, uint32_t *jobs, int first, int end, int maxJobs) {
         const int cols=(w+63)/64;
-        if (w>4096 || h*3/2>4096) return 0;
+        if (w>4096 || h*3/2>8192) return 0;
         for (auto& bin : bins) bin.clear();
 
         for (int ss=0; ss<2; ++ss) {
@@ -96,7 +96,7 @@ private:
                             else mode=(!cy && upper)?4:3;
                         }
                         unsigned levels=upper|(lower<<8)|(l<<16)|(r<<24);
-                        unsigned xy=(x-8)|((y-8+ss*h)<<12)|(mode<<24);
+                        unsigned xy=(x-8)|((y-8+ss*h)<<12)|(mode<<25);
                         bins[mode].push_back({xy,levels});
                         if (ss) bins[mode].push_back({xy+unsigned(w/2),levels});
                     }

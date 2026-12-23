@@ -271,8 +271,8 @@ void tiles() {
     int horizontal = int((levels>>16)&255u);
     if (vertical == 0) vertical = -1;
     if (horizontal == 0) horizontal = -1;
-    ivec2 origin = ivec2(coord&4095u, (coord>>12)&4095u);
-    int mode = int(coord>>24);
+    ivec2 origin = ivec2(coord&4095u, (coord>>12)&8191u);
+    int mode = int(coord>>25);
     bool onlyH = mode == 1;
     bool both = mode >= 2;
     ivec2 stepXY = onlyH ? ivec2(0,1) : ivec2(1,0);

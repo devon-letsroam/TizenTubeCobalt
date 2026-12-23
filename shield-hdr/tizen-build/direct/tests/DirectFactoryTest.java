@@ -31,7 +31,7 @@ public class DirectFactoryTest {
     final Context ctx = mock(Context.class);
     final PackageManager pm = mock(PackageManager.class);
     final MediaCodecBridge.ColorInfo color = pq();
-    boolean available = true, accept = true, start = true;
+    boolean available = true, prepared = true, accept = true, start = true;
     SharedPreferences prefs;
     SurfaceTexture texture;
     Surface surface;
@@ -53,6 +53,7 @@ public class DirectFactoryTest {
             if (method.equals("codecSupport")) {
                 assertNull(data);
                 result.putBoolean("available",available);
+                result.putBoolean("prepared",prepared);
             } else {
                 assertEquals("codec",method);
                 assertSame(surface,data.getParcelable("surface"));
@@ -111,6 +112,7 @@ public class DirectFactoryTest {
         if (surface != null) surface.release();
         if (texture != null) texture.release();
         ContextUtils.context = null;
+        ShieldDirect.pqDisplay = null;
         MediaCodecOutputTracker.instance = null;
     }
     MediaCodecBridge create() {
@@ -130,6 +132,35 @@ public class DirectFactoryTest {
         provider.exported = true;
         when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_NO_MATCH);
         assertNull(create());
+        assertTrue(events.isEmpty());
+    }
+
+    @Test public void checkPreparedWorkerAndOutputAtProbeAndAtOpen() throws Exception {
+        assertFalse(ShieldDirect.prepared(ctx));
+        ShieldDirect.pqDisplay = () -> false;
+        assertFalse(ShieldDirect.prepared(ctx));
+        assertTrue(events.isEmpty());
+        ShieldDirect.pqDisplay = () -> true;
+        prepared = false;
+        assertFalse(ShieldDirect.prepared(ctx));
+        assertNull(create());
+        prepared = true;
+        assertTrue(ShieldDirect.prepared(ctx));
+        ShieldDirect.pqDisplay = () -> false;
+        assertNull(create());
+        assertFalse(events.contains("codec"));
+        ShieldDirect.pqDisplay = () -> true;
+        assertNotNull(create());
+        assertTrue(events.contains("codec"));
+    }
+
+    @Test public void webmPreferenceAndSignerBothRequiredBeforeProbing() throws Exception {
+        ShieldDirect.pqDisplay = () -> true;
+        prefs.edit().putBoolean("prefer-hdr",false).commit();
+        assertFalse(ShieldDirect.prepared(ctx));
+        prefs.edit().putBoolean("prefer-hdr",true).commit();
+        when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_NO_MATCH);
+        assertFalse(ShieldDirect.prepared(ctx));
         assertTrue(events.isEmpty());
     }
 

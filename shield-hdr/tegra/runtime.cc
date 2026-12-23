@@ -184,7 +184,7 @@ class Translator : private Programs {
     bool trace=getenv("TR_TRACE");
     std::array<Frame,slots> ring;
     // Eight VP9 reference indices, up to ten Media3 output handles and
-    // one image under reconstruction. The images are allocated on demand.
+    // one image under reconstruction. Extra reference images grow on demand.
     static constexpr size_t pictureLimit = 8+10+1;
     std::array<Picture,pictureLimit> pictures;
     bool external = false;
@@ -414,30 +414,33 @@ class Translator : private Programs {
     // pool on first open, cached warm-up and a completely cold launch.
     // Each task writes a different handle. The unflagged Vulkan cache is
     // internally synchronized. Never publish or save it before every join.
+    template<size_t N, class Task>
+    static void runWorkers(Task task) {
+        std::thread workers[N-1];
+        std::exception_ptr errors[N];
+        auto run=[&](size_t id) {
+            try { task(id); }
+            catch (...) { errors[id]=std::current_exception(); }
+        };
+        try {
+            for (size_t i=1;i<N;++i) workers[i-1]=std::thread(run,i);
+        } catch (const std::system_error&) {
+            // The calling thread also drains the queue.
+        }
+        run(0);
+        for (auto& t:workers) if (t.joinable()) t.join();
+        for (auto& error:errors) if (error) std::rethrow_exception(error);
+    }
     void preparePipelines(VkPipelineCache cache) {
         constexpr int order[]={4,7,2,8,1,0,3,6,9,10,11};
         std::atomic_size_t next{0};
-        std::thread workers[3];
-        std::exception_ptr errors[4];
-        auto compile=[&](int id) {
-            try {
-                for (;;) {
-                    auto job=next.fetch_add(1,std::memory_order_relaxed);
-                    if (job>=std::size(order)) break;
-                    pipeline(order[job],nullptr,cache);
-                }
-            } catch (...) {
-                errors[id]=std::current_exception();
+        runWorkers<4>([&](size_t) {
+            for (;;) {
+                auto job=next.fetch_add(1,std::memory_order_relaxed);
+                if (job>=std::size(order)) break;
+                pipeline(order[job],nullptr,cache);
             }
-        };
-        try {
-            for (int i=0;i<3;++i) workers[i]=std::thread(compile,i+1);
-        } catch (const std::system_error&) {
-            // If the OS refuses a thread, finish on the available workers.
-        }
-        compile(0);
-        for (auto& t:workers) if (t.joinable()) t.join();
-        for (auto& error:errors) if (error) std::rethrow_exception(error);
+        });
     }
 #endif
     void initPipelines(std::vector<uint8_t>* saved) {
@@ -666,7 +669,7 @@ class Translator : private Programs {
     // Offsets are in words except the dynamic offset Vulkan receives.
     // Limit each dispatch to its 64 KiB uniform window. Residual addresses
     // still index the complete storage buffer in set zero.
-    void motion(Frame& f,int k,int first,int count) {
+    void motion(Frame& f,int k,int first,int count,bool direct=false) {
         require(first>=0 && !(first&3) && first<=capacity &&
                 count>=0 && count<=(capacity-first)/4,"motion input span");
         // The last full window ends exactly at the allocated buffer end.
@@ -685,7 +688,12 @@ class Translator : private Programs {
             const int start=first-f.motionBase;
             const int n=std::min(count,(motionWords-start)/4);
             require(start>=0 && n>0,"motion command window");
-            dispatch(f.cmd,{w,h,start,n,visibleWidth,invW,invH},k==0?(n+1)/2:n);
+            // Each direct group covers eight 4x4 jobs, two 8x8 jobs or
+            // two 16x16 jobs. General 4x4 jobs still use helper lanes.
+            int groups=n;
+            if (direct && k==0) groups=(n+7)/8;
+            else if (k==0 || direct) groups=(n+1)/2;
+            dispatch(f.cmd,{w,h,start,n,visibleWidth,invW,invH},groups);
             first+=n*4;
             count-=n;
         }
@@ -711,17 +719,18 @@ class Translator : private Programs {
     }
     int maskOffset() const { return offset(tiles); }
     int jobOffset(int column) const { return maskOffset()+(cols+column)*rows*48; }
-    // Reuse FFmpeg's slice workers after all tile jobs have joined. Each
-    // component owns a separate mask cache line, bin set and job span.
-    // Vulkan command recording stays entirely on the caller.
-    template<class Job> static int pair(AVCodecContext *decoder, Job& action) {
-        auto call=[](AVCodecContext*,void *args,int plane,int) -> int {
-            try { (*static_cast<Job *>(args))(plane); return 0; }
+    // Reuse the tile workers for disjoint spans after the decoder joins.
+    // Only the caller records Vulkan commands.
+    template<int N, class Job> static int runJobs(AVCodecContext *decoder, Job& action) {
+        auto call=[](AVCodecContext*,void *args,int job,int) -> int {
+            try { (*static_cast<Job *>(args))(job); return 0; }
             catch (...) { return -1; }
         };
-        int status[2]={-1,-1};
-        if (decoder->execute2(decoder,call,&action,status,2)<0) return -1;
-        return status[0] | status[1];
+        int status[N];
+        std::fill_n(status,N,-1);
+        if (decoder->execute2(decoder,call,&action,status,N)<0) return -1;
+        for (int result:status) if (result<0) return -1;
+        return 0;
     }
     int encode(Frame& f, AVCodecContext *decoder, int level, int sharpness) {
         int batches=3, spill=0;
@@ -755,6 +764,13 @@ class Translator : private Programs {
             }
             if (spill>limit-begin) return -1;
         }
+        // Multi-megabyte keyframes otherwise copy every tile on one core.
+        // Keep short spans inline. Divide larger ones at batch boundaries
+        // by word count, preserving the original order and all bounds checks.
+        const bool parallel=spill>=256*1024;
+        int cuts[5]={0,batches,batches,batches,batches};
+        int starts[4]={begin};
+        int next=1;
         int cursor=begin;
         int bound=-1;
         int sizes[3]{};
@@ -773,7 +789,7 @@ class Translator : private Programs {
                     vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[pipeline]);
                     bound=pipeline;
                 }
-                motion(f,k,first,count);
+                motion(f,k,first,count,true);
             }
             int start=cursor;
             for (int i=0;i<tiles;++i) {
@@ -782,8 +798,12 @@ class Translator : private Programs {
                 const Batch& b=c.batch[k];
                 int words=int(b.size())*4;
                 if (words>capacity-cursor) return -1;
-                memcpy(f.input.words+cursor,b.data(),words*4);
+                if (!parallel) memcpy(f.input.words+cursor,b.data(),words*4);
                 cursor+=words;
+            }
+            if (parallel && next<4 && cursor-begin>=next*(spill/4)) {
+                cuts[next]=k+1;
+                starts[next++]=cursor;
             }
             int count=(cursor-start)/4;
             if (k<3) sizes[k]+=count;
@@ -815,6 +835,21 @@ class Translator : private Programs {
             }
         }
         stamp(f,2);
+        if (parallel) {
+            auto copy=[&](int job) {
+                uint32_t *dst=f.input.words+starts[job];
+                for (int k=cuts[job]; k<cuts[job+1]; ++k) {
+                    for (int i=0;i<tiles;++i) {
+                        const auto& c=commands[i];
+                        if (k>=c.used || c.batch[k].empty()) continue;
+                        const Batch& b=c.batch[k];
+                        memcpy(dst,b.data(),b.size()*sizeof(Record));
+                        dst+=4*b.size();
+                    }
+                }
+            };
+            if (runJobs<4>(decoder,copy)<0) return -1;
+        }
         if (level) {
             const int mask=maskOffset();
             range(f.input,mask,jobOffset(0));
@@ -848,7 +883,7 @@ class Translator : private Programs {
                 }
             };
             if (blocks>=512) {
-                if (pair(decoder,process)<0) return -1;
+                if (runJobs<2>(decoder,process)<0) return -1;
             } else {
                 process(0);
                 process(1);
@@ -892,6 +927,9 @@ public:
         depth(w*h*3/32) {
         require((width==3840 && h==2160) || (width==2560 && h==1440) ||
                 (width==1920 && h==1080) || (width==1280 && h==720) ||
+                (width==2160 && h==3840) || (width==1440 && h==2560) ||
+                (width==1080 && h==1920) || (width==720 && h==1280) ||
+                (width==h && (h==2160 || h==1440 || h==1080 || h==720)) ||
                 (width==854 && h==480) || (width==640 && h==360) ||
                 (width==426 && h==240) || (width==256 && h==144), "unsupported dimensions");
     }
@@ -917,16 +955,38 @@ public:
         if (warming) std::swap(idle,static_cast<Programs&>(*this));
 #endif
     }
-    void init(bool attached) {
-        prepare(attached);
+    void initSlots() {
         initPools();
         for (auto& f:ring) initFrame(f);
+#ifdef TEGRA_PLAYER
+        if (external) initDisplay();
+#endif
+    }
+    void init(bool attached) {
+        prepare(attached);
+#ifdef TEGRA_PLAYER
+        if (external && w*h==3840*2160) {
+            // Reserve the ten queued pictures and the next destination
+            // before playback. Only the caller touches command/descriptor
+            // pools. Workers initialize disjoint images, views and memory.
+            // All must finish before any decode, submission or cleanup.
+            std::atomic_uint next{0};
+            runWorkers<3>([&](size_t worker) {
+                if (!worker) initSlots();
+                for (;;) {
+                    unsigned i=next.fetch_add(1,std::memory_order_relaxed);
+                    if (i>=11) break;
+                    allocate(pictures[i]);
+                }
+            });
+        } else
+#endif
+        {
+            initSlots();
+        }
         if (!external) allocate(rgb,true);
 #ifdef TEGRA_BENCH
         if (fragment) VK(draw.open(dev,pipelineLayout,visibleWidth,h));
-#endif
-#ifdef TEGRA_PLAYER
-        if (external) initDisplay();
 #endif
         if (verify) allocate(readback,w*h*3,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         std::fill_n(dpb,8,-1);
@@ -1034,7 +1094,7 @@ public:
         si.commandBufferCount=1;
         si.pCommandBuffers=&f.cmd;
 #ifdef TEGRA_PLAYER
-        if (external && h==2160) {
+        if (external && w*h==3840*2160) {
             // Keep the three CPU recording slots, but leave at most two
             // reconstructions ahead of a time-sensitive PQ draw. Finish
             // outside the lock so display submission can pass us here.
@@ -1053,7 +1113,7 @@ public:
         f.busy=true;
         f.upload=ms(start);
 #ifdef TEGRA_PLAYER
-        if (external && h==2160 && serial<120) {
+        if (external && w*h==3840*2160 && serial<120) {
             firstParse+=f.parse;
             firstWait+=f.wait;
             firstSubmit+=f.upload;
@@ -1133,11 +1193,11 @@ public:
                 // Opening a swapchain does not submit any decode work. The
                 // error path may wait for the presentation queue during cleanup.
                 std::unique_lock<std::mutex> lock(submitLock,std::defer_lock);
-                if (h!=2160 || queue==presentQueue) lock.lock();
+                if (w*h!=3840*2160 || queue==presentQueue) lock.lock();
                 VK(output.open(instance,physical,dev,presentQueue,0,window,visibleWidth,h,slots,rate,md));
                 surface=window;
             }
-            if (h==2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR",
+            if (w*h==3840*2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR",
                 "Tegra 4K swapchain %.1fms sharedQueue=%d",ms(start),int(presentQueue==queue));
         }
         return surface==window;
@@ -1325,7 +1385,7 @@ void *gpu_player(int w,int h) {
     auto start=Clock::now();
     auto trans=std::make_unique<Translator>(w,h,false,true);
     trans->init(true);
-    if (h==2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR","Tegra 4K setup %.1fms",ms(start));
+    if (w*h==3840*2160) __android_log_print(ANDROID_LOG_INFO,"ShieldHDR","Tegra 4K setup %.1fms",ms(start));
     return trans.release();
 }
 int gpu_take(void *p) {return gpu(p).take();}

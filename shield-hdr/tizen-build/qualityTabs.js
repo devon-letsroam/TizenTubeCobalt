@@ -1,4 +1,5 @@
-// Loaded once per document. The host supplies preference and actual playback separately.
+// The host loads this only for a supported HDR track and detaches on exit.
+// Preference and the actual picture are separate.
 // Use the same popup renderer as TizenTube. The TV owns all keys and focus.
 (() => {
   if (window.__shieldRange) return;
@@ -10,7 +11,7 @@
   // Rebuild cached popups from their original commands. This also prevents
   // TizenTube from splicing its own playback shortcuts into the same copy twice.
   const originals = new WeakMap();
-  let requested = '', retryChoiceAt = 0;
+  let requested = '', retryChoiceAt = 0, previous, watch = '';
   const text = label => label?.simpleText || label?.content || label?.runs?.map(run => run.text).join('') || '';
   const selected = endpoint => {
     const a = endpoint?.signalAction;
@@ -32,7 +33,7 @@
   }
   const rangeId = 'shield-range';
   const status = () => !playing ? preferred + ' preferred'
-    : playing === preferred ? 'Playing ' + playing
+    : playing === preferred ? 'Playing ' + (sourceSize ? sourceSize + ' ' : '') + playing
     : preferred + ' preferred · Playing ' + playing;
   const back = () => ({ signalAction: { signal: 'POPUP_BACK' } });
   // This is the same two-panel modal used by TizenTube's settings. Opening
@@ -62,18 +63,25 @@
     // The speed icon is a second stable marker for translated TV menus.
     if (quality < 0 && !links.some(link =>
         ['SPEEDOMETER', 'SLOW_MOTION_VIDEO'].includes(link?.icon?.iconType))) return node;
-    const at = quality >= 0 ? quality + 1 : items.length;
+    // Leave every stock row at its original position. Show the encoded
+    // size only on the active picture and preserve complex localized labels.
+    const rows = items.slice();
+    const link = links[quality];
+    if (sourceSize && link && (!link.subtitle || typeof link.subtitle.simpleText === 'string')) {
+      rows[quality] = { ...items[quality], compactLinkRenderer: { ...link,
+        subtitle: { ...link.subtitle, simpleText: sourceSize + ' HDR' } } };
+    }
     const row = { compactLinkRenderer: {
       title: { simpleText: 'HDR / SDR' }, subtitle: { simpleText: status() },
       icon: { iconType: 'VIDEO_QUALITY' }, secondaryIcon: { iconType: 'CHEVRON_RIGHT' },
       serviceEndpoint: rangePanel()
     }};
-    const next = { ...node, items: [...items.slice(0, at), row, ...items.slice(at)] };
+    const next = { ...node, items: [...rows, row] };
     const i = node.selectedIndex;
     if (Number.isInteger(i) && i >= 0 && i < items.length) {
       // The TizenTube resolver may still splice its shortcuts into this list.
       // Resolve the focused row by identity when the native renderer reads it.
-      let current = items[i], fallback = i + (i >= at ? 1 : 0);
+      let current = rows[i], fallback = i;
       Object.defineProperty(next, 'selectedIndex', {
         configurable: true, enumerable: true,
         get() {
@@ -122,20 +130,27 @@
     });
     if (!hasQualityAction && !(hasSize && (/quality/i.test(id) || /^\s*(?:video )?quality\s*$/i.test(header)))) return command;
     // Copy only the popup path. Preserve each stock item, tracking field and endpoint.
-    const i = node.selectedIndex ?? 0;
-    node = { ...node, items: [choice('HDR'), choice('SDR'), ...items] };
-    if (Number.isInteger(i) && i >= 0 && i < items.length) node.selectedIndex = i + 2;
+    node = { ...node, items: [...items, choice('HDR'), choice('SDR')] };
     if (header && !h.subtitle && !h.image && !h.style && !h.tabs && !h.buttons) {
       parents[panelIndex] = { ...panel, header: { ...panel.header, overlayPanelHeaderRenderer:
         { ...h, subtitle: { simpleText: status() } } } };
     }
     return rebuild(node);
   }
+  function unhook() {
+    // Never overwrite a downstream extension that wrapped us after installation.
+    if (owner && wrapper && owner.resolveCommand === wrapper) owner.resolveCommand = previous;
+    owner = wrapper = previous = null;
+    retry = 0;
+  }
   function attach() {
     const table = window._yttv;
     if (!table || (registry === table && wrapper &&
         table[slot]?.instance === owner && owner.resolveCommand === wrapper)) return;
-    if (registry !== table) { owner = wrapper = null; retry = 0; registry = table; }
+    if (registry !== table || (owner && table[slot]?.instance !== owner)) {
+      unhook();
+      registry = table;
+    }
     if (performance.now() < retry) return;
     retry = performance.now() + 1000;
     for (const key in table) {
@@ -148,7 +163,10 @@
         if (wrapper !== next) return base.apply(this, arguments);
         try {
           const mode = selected(command);
-          if (mode) preferred = pending = mode;
+          if ((mode || command?.openPopupAction) && watch &&
+              (window.location.href.match(/(?:[?&]v=|[/]shorts[/])([a-zA-Z0-9_-]{11})(?=[&#?/]|$)/) || [])[1] !== watch) {
+            unhook();
+          } else if (mode) preferred = pending = mode;
           else if (command?.openPopupAction) {
             const source = originals.get(command) || command;
             const result = decorate(source);
@@ -160,6 +178,7 @@
       };
       Object.assign(next, base);
       target.resolveCommand = next;
+      previous = base;
       owner = target;
       slot = key;
       wrapper = next;
@@ -167,7 +186,15 @@
     }
   }
   window.__shieldRange = {
-    sync(preferHdr, playingHdr, loginRequired, direct, source) {
+    detach() {
+      unhook();
+      requested = pending = watch = '';
+      registry = null;
+      delete window.__shieldRange;
+      delete window.__shieldRangeNext;
+    },
+    sync(preferHdr, playingHdr, loginRequired, direct, source, id) {
+      watch = id || '';
       // A second WebContents poll can already be queued with the previous
       // preference. Hold the choice until the host acknowledges it. Retry a
       // missed callback after a pause, never an acknowledged or same-mode tap.
@@ -186,7 +213,7 @@
       // Show the track's encoded size and rate only with a confirmed picture.
       // The native codec has its own Quality list and can switch tracks.
       sourceSize = !nativeCodec && playingHdr && typeof source === 'string'
-        ? (/^(?:1080|1440|2160)p(?:24|25|30|48|50|60)?\b/.exec(source)?.[0] || '') : '';
+        ? (/^(?:720|1080|1440|2160)p(?:24|25|30|48|50|60)?\b/.exec(source)?.[0] || '') : '';
       playing = playingHdr == null ? '' : playingHdr ? 'HDR' : 'SDR';
       try { attach(); } catch (_) { /* Unsupported app revisions keep their stock menu. */ }
       return result;

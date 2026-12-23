@@ -64,8 +64,8 @@ test('keeps native focus and every original endpoint, original cached menu remai
   assert.equal(h.last.count,3);assert.equal(h.last.context,17);assert.equal(h.last.extra,'forward');
   assert.equal(h.last.cmd.correlationId,42);
   assert.equal(src.items.length,4);assert.equal(src.selectedIndex,1);assert.equal(h.rows.length,6);
-  assert.equal(h.focus,3);assert.equal(h.rows[h.focus],src.items[1]);
-  src.items.forEach((row,i)=>assert.equal(row,h.rows[i+2]));
+  assert.equal(h.focus,1);assert.equal(h.rows[h.focus],src.items[1]);
+  src.items.forEach((row,i)=>assert.equal(row,h.rows[i]));
   h.key('Down');h.key('OK');assert.equal(h.last.cmd,src.items[2].compactLinkRenderer.serviceEndpoint);
   assert.equal(h.sync(true,false),'');
   h.key('Back');assert.equal(h.back,1);assert.equal(h.sync(true,false),'');
@@ -73,17 +73,17 @@ test('keeps native focus and every original endpoint, original cached menu remai
 
 test('native D-pad chooses only one mode and uses native popup back',()=>{
   const h=host();h.sync(true,false);h.send(menu());
-  const [hdr,sdr]=h.rows.map(x=>x.compactLinkRenderer);
+  const [hdr,sdr]=h.rows.slice(-2).map(x=>x.compactLinkRenderer);
   assert.equal(hdr.title.simpleText,'HDR');assert.equal(sdr.title.simpleText,'SDR');
   assert.equal(hdr.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
   assert.equal(sdr.secondaryIcon.iconType,'RADIO_BUTTON_UNCHECKED');
   assert.equal(sdr.subtitle.simpleText,'Playing now');assert.notEqual(hdr.subtitle.simpleText,'Playing now');
-  h.key('Up');h.key('Up');assert.equal(h.focus,1);assert.equal(h.key('OK'),712);
+  h.key('Down');h.key('Down');h.key('Down');h.key('Down');assert.equal(h.focus,5);assert.equal(h.key('OK'),712);
   assert.equal(h.back,1);assert.equal(h.sync(true,false),'SDR');assert.equal(h.sync(false,false),'');
-  h.send(menu());assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
-  h.key('Up');h.key('Up');h.key('Up');h.key('OK');assert.equal(h.back,2);
+  h.send(menu());assert.equal(h.rows[5].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  h.key('Down');h.key('Down');h.key('Down');h.key('OK');assert.equal(h.back,2);
   assert.equal(h.sync(false,false),'HDR');assert.equal(h.sync(true,true),'');
-  h.send(menu());assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  h.send(menu());assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'Playing now');
 });
 
 test('no command interception on settings, captions, speeds, malformed or unrelated menus',()=>{
@@ -102,8 +102,8 @@ test('localized quality via service action or ID, and English header fallback',(
                      ['native','Qualité','selectVideoQualityCommand'],['native','Quality','unknown']]){
     const h=host();h.sync(false,null);
     const item=menu(...spec);delete panel(item).selectedIndex;
-    h.send(item);assert.equal(h.rows.length,6);assert.equal(h.focus,2);
-    assert.ok(!h.rows.slice(0,2).some(x=>x.compactLinkRenderer.subtitle.simpleText==='Playing now'));
+    h.send(item);assert.equal(h.rows.length,6);assert.equal(h.focus,undefined);
+    assert.ok(!h.rows.slice(-2).some(x=>x.compactLinkRenderer.subtitle.simpleText==='Playing now'));
   }
 });
 
@@ -116,7 +116,7 @@ test('late resolver and TizenTube rewrapping are idempotent and preserve wrapper
   h.owner.resolveCommand=function(...args){return a.apply(this,args)};
   h.advance();h.sync(true,false);h.send(menu());assert.equal(h.rows.length,6);
   h.send(h.last.cmd);assert.equal(h.rows.length,6);
-  h.key('Up');h.key('Up');h.key('OK');
+  h.key('Down');h.key('Down');h.key('Down');h.key('Down');h.key('OK');
   assert.equal(h.sync(true,false),'SDR');assert.equal(h.sync(false,false),'');
 });
 
@@ -138,12 +138,12 @@ test('settings opens a native range picker and Back discards without changing pl
   Object.freeze(old.items);Object.freeze(old);
   h.sync(true,false);h.send(stock);
   assert.equal(h.rows.length,4);
-  assert.equal(h.focus,2);assert.equal(h.rows[2],old.items[1]);assert.equal(h.rows[3],old.items[2]);
-  assert.equal(h.rows[1].compactLinkRenderer.title.simpleText,'HDR / SDR');
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'HDR preferred · Playing SDR');
+  assert.equal(h.focus,1);assert.equal(h.rows[1],old.items[1]);assert.equal(h.rows[2],old.items[2]);
+  assert.equal(h.rows[3].compactLinkRenderer.title.simpleText,'HDR / SDR');
+  assert.equal(h.rows[3].compactLinkRenderer.subtitle.simpleText,'HDR preferred · Playing SDR');
   assert.equal(old.items.length,3);
   h.send(h.last.cmd);assert.equal(h.rows.length,4);
-  h.key('Up');h.key('OK');
+  h.key('Down');h.key('Down');h.key('OK');
   assert.equal(h.rows.length,2);assert.equal(h.focus,0);
   assert.equal(title(h.last.cmd).title.simpleText,'HDR / SDR');
   assert.equal(title(h.last.cmd).subtitle.simpleText,'HDR preferred · Playing SDR');
@@ -154,7 +154,7 @@ test('settings opens a native range picker and Back discards without changing pl
 });
 test('range picker refreshes cached state and uses stock Up, Down, OK and Back',()=>{
   const h=host();h.sync(true,true);h.send(playback());
-  const picker=h.rows[1].compactLinkRenderer.serviceEndpoint;
+  const picker=h.rows[3].compactLinkRenderer.serviceEndpoint;
   h.send(picker);assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing HDR');
   h.key('Down');h.key('OK');
   assert.equal(h.back,1);assert.equal(h.sync(true,true),'SDR');
@@ -206,18 +206,18 @@ test('TizenTube can insert its own buttons after the picker without moving stock
   const cached=h.last.cmd;
   h.sync(false,false);h.send(cached);
   assert.equal(h.rows.length,7);assert.equal(h.rows[h.focus],original);
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
+  assert.equal(h.rows[6].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
 });
 
 test('reopening a decorated Quality command updates preference and active output together',()=>{
   const h=host();h.sync(true,true);h.send(menu());
   const cached=h.last.cmd;
   h.sync(false,false);h.send(cached);
-  assert.equal(h.rows.length,6);assert.equal(h.focus,3);
+  assert.equal(h.rows.length,6);assert.equal(h.focus,1);
   assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing SDR');
-  assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
-  assert.notEqual(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[5].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  assert.equal(h.rows[5].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.notEqual(h.rows[4].compactLinkRenderer.subtitle.simpleText,'Playing now');
 });
 
 test('replacing a resolver instance in the same YouTube table restores the picker',()=>{
@@ -225,28 +225,28 @@ test('replacing a resolver instance in the same YouTube table restores the picke
   h.window._yttv.service.instance=fresh.owner;
   h.advance();h.sync(false,false);fresh.send(menu());
   assert.equal(fresh.rows.length,6);
-  assert.equal(fresh.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
-  fresh.key('Up');fresh.key('Up');fresh.key('Up');fresh.key('OK');
+  assert.equal(fresh.rows[5].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  fresh.key('Down');fresh.key('Down');fresh.key('Down');fresh.key('OK');
   assert.equal(h.sync(false,false),'HDR');
 });
 
 test('slow Java callbacks cannot revert a selection; acknowledged changes stop retrying',()=>{
   const h=host();h.sync(true,true);h.send(playback());
-  h.key('Up');h.key('OK');h.key('Down');h.key('OK');
+  h.key('Down');h.key('Down');h.key('OK');h.key('Down');h.key('OK');
   assert.equal(h.sync(true,true),'SDR');
   // A second poll can already be queued with the previous host preference.
   assert.equal(h.sync(true,true),'');
   h.send(playback());
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'SDR preferred · Playing HDR');
+  assert.equal(h.rows[3].compactLinkRenderer.subtitle.simpleText,'SDR preferred · Playing HDR');
   h.advance();assert.equal(h.sync(true,true),'SDR'); // callback missed on stop
   assert.equal(h.sync(false,false),'');h.advance();assert.equal(h.sync(false,false),'');
   h.send(playback());
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
+  assert.equal(h.rows[3].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
 });
 
 test('reselecting HDR after an SDR fallback sends exactly one retry',()=>{
   const h=host();h.sync(true,false);h.send(playback());
-  h.key('Up');h.key('OK');h.key('OK');
+  h.key('Down');h.key('Down');h.key('OK');h.key('OK');
   assert.equal(h.sync(true,false),'HDR');
   assert.equal(h.sync(true,false),'');
   assert.equal(h.sync(true,true),'');
@@ -255,14 +255,14 @@ test('reselecting HDR after an SDR fallback sends exactly one retry',()=>{
 test('sign-in status and actual playback refresh on the same cached quality menu',()=>{
   const h=host(), cached=menu();
   h.sync(true,false,true);h.send(cached);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'YouTube requires sign-in');
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'YouTube requires sign-in');
+  assert.equal(h.rows[5].compactLinkRenderer.subtitle.simpleText,'Playing now');
   h.sync(true,false,false);h.send(cached);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'When available');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'When available');
   h.sync(true,true,true);h.send(cached);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'Playing now');
   h.sync(false,false,true);h.send(cached);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'When available');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'When available');
 });
 
 test('source size is bound to the active picture and never follows a stale Quality command',()=>{
@@ -275,20 +275,81 @@ test('source size is bound to the active picture and never follows a stale Quali
     [true,'2160p600 HDR','Playing now'],
     [null,'1440p60 HDR10','When available']]){
     h.sync(true,playing,false,false,source);h.send(cmd);
-    assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,detail);
-    assert.equal(h.focus,3);
+    assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,detail);
+    assert.equal(h.focus,1);
   }
 });
 test('native codec shows its startup and deferred SDR preference in the same picker',()=>{
   const h=host(),cmd=menu();
   h.sync(true,null,false,true);h.send(cmd);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Starting HDR');
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Applies to the next video');
-  h.key('Up');h.key('Up');h.key('OK');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'Starting HDR');
+  assert.equal(h.rows[5].compactLinkRenderer.subtitle.simpleText,'Applies to the next video');
+  h.key('Down');h.key('Down');h.key('Down');h.key('Down');h.key('OK');
   assert.equal(h.sync(true,true,false,true),'SDR');
   h.sync(false,true,false,true);h.send(cmd);
-  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
-  assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  assert.equal(h.rows[4].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[5].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
   h.sync(false,false,false,false);h.send(cmd);
-  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.equal(h.rows[5].compactLinkRenderer.subtitle.simpleText,'Playing now');
+});
+
+test('HDR choices never shift any native Quality row or a cached focus index',()=>{
+  for(let index=0;index<4;index++){
+    const h=host(),cmd=menu(),original=panel(cmd);
+    original.selectedIndex=index;
+    h.sync(true,true,false,false,'2160p60 HDR10');
+    h.send(cmd);
+    assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing 2160p60 HDR');
+    for(let i=0;i<10;i++){
+      assert.equal(h.focus,index);
+      assert.equal(h.rows.length,6);
+      original.items.forEach((item,i)=>assert.equal(item,h.rows[i]));
+      h.send(h.last.cmd);
+    }
+    h.key('OK');
+    assert.equal(h.last.cmd,original.items[index].compactLinkRenderer.serviceEndpoint);
+  }
+});
+test('Quality subtitle describes the confirmed source only and keeps the same command',()=>{
+  const h=host(),cmd=playback(),stock=panel(cmd);
+  stock.selectedIndex=0;
+  const old=stock.items[0].compactLinkRenderer;
+  old.subtitle={simpleText:'Auto',tracking:123};
+  h.sync(true,true,false,false,'2160p60 HDR10');h.send(cmd);
+  const cached=h.last.cmd,link=h.rows[0].compactLinkRenderer;
+  assert.equal(link.subtitle.simpleText,'2160p60 HDR');
+  assert.equal(link.subtitle.tracking,123);
+  assert.equal(old.subtitle.simpleText,'Auto');
+  assert.equal(h.focus,0);h.key('OK');assert.equal(h.last.cmd,old.serviceEndpoint);
+  h.sync(false,false);h.send(cached);
+  assert.equal(h.rows[0],stock.items[0]);assert.equal(h.focus,0);
+  old.subtitle={runs:[{text:'Original'}]};
+  h.sync(true,true,false,false,'1440p60 HDR10');h.send(cmd);
+  assert.equal(h.rows[0],stock.items[0]);
+});
+test('leaving an HDR watch page restores the exact stock resolver and pending keys cannot leak',()=>{
+  const h=host(),orig=h.owner.resolveCommand;
+  h.window.location={href:'https://www.youtube.com/tv#/watch?v=abcdefghijk'};
+  h.sync(true,true,false,false,'2160p60 HDR10','abcdefghijk');
+  h.send(menu());assert.equal(h.rows.length,6);
+  const prev=h.window.__shieldRange;
+  h.send(h.rows[5].compactLinkRenderer.serviceEndpoint);
+  prev.detach();
+  assert.equal(h.owner.resolveCommand,orig);
+  assert.equal(h.window.__shieldRange,undefined);
+  const stock=playback();h.send(stock);assert.equal(h.last.cmd,stock);
+  h.install();assert.equal(h.sync(true,true),'');
+});
+test('navigation beats a delayed host reply and never replaces another extension',()=>{
+  const h=host(),stock=menu();
+  h.window.location={href:'https://www.youtube.com/tv#/watch?v=abcdefghijk'};
+  h.sync(true,true,false,false,'2160p60 HDR10','abcdefghijk');
+  const old=h.owner.resolveCommand;
+  const later=function(...args){return old.apply(this,args)};
+  h.owner.resolveCommand=later;
+  h.window.location.href='https://www.youtube.com/tv#/watch?v=lmnopqrstuv';
+  h.send(stock);assert.equal(h.last.cmd,stock);
+  h.window.__shieldRange.detach();
+  assert.equal(h.owner.resolveCommand,later);
+  h.send(stock);assert.equal(h.last.cmd,stock);
 });

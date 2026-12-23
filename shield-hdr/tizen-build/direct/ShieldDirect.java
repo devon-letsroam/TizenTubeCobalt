@@ -42,6 +42,17 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
     // A stock build has no dependency on this optional decoder.
     public static final java.util.function.IntSupplier PICTURE_STATE =
             () -> !isActive() ? 0 : hasPicture() ? 2 : 1;
+    // The WebM review build registers this before adding format support.
+    // An ordinary direct-only build leaves Cobalt's negotiation untouched.
+    static volatile java.util.function.BooleanSupplier pqDisplay;
+    static boolean prepared(Context ctx) throws RemoteException {
+        java.util.function.BooleanSupplier screen = pqDisplay;
+        if (screen == null || !screen.getAsBoolean() || verifiedUid(ctx) < 0 ||
+                !ctx.getSharedPreferences("shield-video", 0).getBoolean("prefer-hdr", true)) return false;
+        Bundle result = call(ctx, "codecSupport", null);
+        return result != null && result.getBoolean("available") && result.getBoolean("prepared");
+    }
+
     private static final AtomicInteger active = new AtomicInteger();
     public static boolean isActive() { return active.get() > 0; }
     private static final AtomicInteger presenting = new AtomicInteger();
@@ -98,6 +109,8 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             if (uid < 0) return null;
             Bundle support = call(ctx, "codecSupport", null);
             if (support == null || !support.getBoolean("available")) return null;
+            java.util.function.BooleanSupplier screen = pqDisplay;
+            if (screen != null && (!screen.getAsBoolean() || !support.getBoolean("prepared"))) return null;
             MediaCodecBridge bridge = new MediaCodecBridge(nativePtr, null, NAME, -1, events, true);
             direct = new ShieldDirect(bridge, uid);
             bridge.mShieldDirect = direct;

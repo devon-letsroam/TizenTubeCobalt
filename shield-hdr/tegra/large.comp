@@ -53,34 +53,43 @@ vec4 across(vec4 a, vec4 e, int k) {
     return filter8(a,vec4(a.y,b.x,a.w,b.z),b,vec4(b.y,c.x,b.w,c.z),
                    c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k,true);
 }
-vec4 down(int j, int k) {
-    vec4 a=tmp[j],b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
+vec4 down(vec4 a, int j, int k) {
+    vec4 b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
     return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
                    c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
 }
 
+void tapEndpoints(sampler2D tex,vec2 center,out vec4 a,out vec4 b) {
+    a=textureGatherOffset(tex,center,ivec2(-4,0)).wzxy;
+    b=textureGatherOffset(tex,center,ivec2( 4,0)).wzxy;
+}
 ivec4 predict(int index, ivec2 start, int cx, int cy, int lane) {
-    vec2 scale=1.0/vec2(width,height*3/2);
+    vec2 scale=intBitsToFloat(ivec2(p1,p2));
     if (cy==0 && lane>=W*W) return ivec4(0);
     ivec2 p=start+2*ivec2(lane%W,lane/W);
-    vec4 a=gatherAt(index,vec2(p)*scale).wzxy;
+    vec4 a;
     if (cx!=0) {
-        vec4 e=gatherAt(index,vec2(p+ivec2(8,0))*scale).wzxy;
+        vec4 e;
+        vec2 center=vec2(p+ivec2(4,0))*scale;
+        if (index==0) tapEndpoints(ref0,center,a,e);
+        else if (index==1) tapEndpoints(ref1,center,a,e);
+        else tapEndpoints(ref2,center,a,e);
         a=across(a,e,cx*4);
-    } else a=a*65535.0+0.5;
+    } else a=gatherAt(index,vec2(p)*scale).wzxy*65535.0+0.5;
     if (cy==0) return ivec4(a);
-    tmp[lane]=floor(a);
+    a=floor(a);
+    tmp[lane]=a;
     barrier();
-    return lane<W*W ? ivec4(down(lane,cy*4)):ivec4(0);
+    return lane<W*W ? ivec4(down(a,lane,cy*4)):ivec4(0);
 }
 
 void main() {
     int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
     uvec4 cmd=block[first/4+int(gl_WorkGroupID.x)];
-    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&4095u);
+    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
     ivec2 start=ivec2(cmd.y&65535u,cmd.y>>16);
     int cx=int(cmd.z&255u),cy=int(cmd.z>>8);
-    int ref=int((cmd.x>>24)&3u);
+    int ref=int((cmd.x>>25)&3u);
     ivec2 delta=2*ivec2(lane%W,lane/W);
     ivec4 value=predict(ref,start,cx,cy,lane);
     if(lane>=W*W) return;

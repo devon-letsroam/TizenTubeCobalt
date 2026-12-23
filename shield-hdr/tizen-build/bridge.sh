@@ -12,10 +12,21 @@ if [[ -f "$bridge" ]] && grep -Fq 'mShieldDirect:Ldev/cobalt/media/ShieldDirect;
     direct=true
     sources+=(direct/ShieldDirect.java direct/stubs/*.java)
 fi
+if [[ -f webm.js ]]; then
+    [[ $direct == true ]] || { echo "WebM support requires the direct codec" >&2; exit 1; }
+    sources+=(direct/ShieldWebm.java)
+fi
 javac -source 8 -target 8 -classpath "$sdk" -d compiled "${sources[@]}"
 classes=(compiled/dev/cobalt/coat/ShieldHdr*.class)
 if [[ $direct == true ]]; then
     classes+=(compiled/dev/cobalt/media/ShieldDirect*.class)
+fi
+if [[ -f webm.js ]]; then
+    classes+=(compiled/dev/cobalt/media/ShieldWebm*.class)
+    cp webm.js src/assets/shield-webm.js
+elif [[ -e src/assets/shield-webm.js ]]; then
+    echo "Unexpected WebM extension asset in stock build" >&2
+    exit 1
 fi
 d8 --lib "$sdk" --min-api 26 --classpath compiled --output compiled "${classes[@]}"
 cp compiled/classes.dex src/classes4.dex

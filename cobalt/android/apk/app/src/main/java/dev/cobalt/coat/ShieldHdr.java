@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcel;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -17,11 +19,14 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.WebContentsObserver;
+import org.chromium.content_public.browser.LoadCommittedDetails;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 import java.util.function.IntSupplier;
 
 /** Optional local video layer. Cobalt retains its timeline, remote, audio, captions and UI. */
@@ -34,6 +39,18 @@ public final class ShieldHdr {
     // 0 means stock playback, 1 is a native PQ codec waiting for a picture,
     // 2 means it submitted a picture. The optional class is absent by default.
     private final IntSupplier directState;
+    private final BiConsumer<WebContents, Boolean> webm;
+
+    @SuppressWarnings("unchecked")
+    private static BiConsumer<WebContents, Boolean> webmExtension(CobaltActivity host) {
+        try {
+            return (BiConsumer<WebContents, Boolean>) Class.forName("dev.cobalt.media.ShieldWebm")
+                    .getConstructor(android.app.Activity.class, java.util.concurrent.Executor.class)
+                    .newInstance(host, WORKER);
+        } catch (ReflectiveOperationException | ClassCastException | SecurityException | LinkageError absent) {
+            return null;
+        }
+    }
 
     private static IntSupplier directPlayback() {
         try {
@@ -49,6 +66,7 @@ public final class ShieldHdr {
     private boolean useDirect(int state) {
         if (state == 0) return false;
         if (!video.isEmpty() || !session.isEmpty() || layer != null) {
+            eligible = "";
             clear();
             video = "";
         }
@@ -80,7 +98,6 @@ public final class ShieldHdr {
     private String recoveryVideo = "";
     private long lastSurfaceRetry;
     private String surfaceRetryVideo = "";
-    private final Runnable refreshBadge = this::quality;
     private final View.OnLayoutChangeListener layout = (v,l,t,r,b,ol,ot,or,ob) -> fit();
     private final View.OnAttachStateChangeListener attachment = new View.OnAttachStateChangeListener() {
         @Override public void onViewAttachedToWindow(View v) {}
@@ -92,38 +109,187 @@ public final class ShieldHdr {
     private boolean opened;
     private boolean showing;
     private ContentProviderClient connection; // worker only
+    // Coalesce polls while Cobalt is busy. Key events still go straight to
+    // the app. A lost callback (for instance during navigation) must expire.
+    private WebContents waitingPage;
+    private int waitingDirect;
+    private long readUntil;
+    private boolean readAgain;
+    private int readTicket;
+    private final Runnable checkTimeout = () -> tickSoon(0);
+    private void forgetRead() {
+        ui.removeCallbacks(checkTimeout);
+        ++readTicket;
+        waitingPage = null;
+        readAgain = false;
+    }
+    // Cobalt commits same-document TV routes and tells us when media starts.
+    // A normal page has no scheduled script, no menu hook and no decoder.
+    private WebContents observedPage;
+    private WebContents menuPage;
+    private WebContentsObserver observer;
+    private String route = "";
+    private String eligible = "";
+    private boolean shortForm;
+    private int contentWidth, contentHeight;
+    private boolean readingMenu;
+    private static final java.util.regex.Pattern WATCH_ID =
+            java.util.regex.Pattern.compile("(?:[?&]v=|/shorts/)([a-zA-Z0-9_-]{11})(?=[&#?/]|$)");
+    private static final java.util.regex.Pattern SHORT_ROUTE =
+            java.util.regex.Pattern.compile("^(?:tv(?:/|[^#]*#/))?shorts[/?]");
+    static boolean isShort(String spec) {
+        int root = spec == null ? -1 : spec.indexOf('/', 8);
+        return root >= 0 && SHORT_ROUTE.matcher(spec).region(root + 1, spec.length()).lookingAt();
+    }
+    static String watchId(String spec) {
+        if (spec == null) return "";
+        int path = spec.startsWith("https://www.youtube.com/") ? "https://www.youtube.com/".length()
+                : spec.startsWith("https://youtube.com/") ? "https://youtube.com/".length() : -1;
+        if (path < 0) return "";
+        int fragment = spec.indexOf('#', path);
+        int start = fragment >= 0 && (spec.startsWith("tv#", path) || spec.startsWith("tv?", path)
+                || spec.startsWith("tv/", path)) ? fragment + 1 : path;
+        if (spec.startsWith("/", start)) ++start;
+        if (spec.startsWith("tv/", start)) start += 3;
+        if (!isShort(spec) && !spec.startsWith("watch?", start) && !spec.startsWith("tv?v=", start)) return "";
+        java.util.regex.Matcher id = WATCH_ID.matcher(spec);
+        return id.find() ? id.group(1) : "";
+    }
+    private void removeMenu() {
+        WebContents page = menuPage;
+        menuPage = null;
+        if (page != null) {
+            try { page.evaluateJavaScript("window.__shieldRange?.detach()", null); }
+            catch (RuntimeException ignored) { /* The document has closed. */ }
+        }
+    }
+    private void leaveRoute() {
+        forgetRead();
+        removeMenu();
+        clear();
+        video = route = eligible = "";
+        shortForm = false;
+        fastUntil = transportUntil = openAfter = 0;
+    }
+    private void stopObserving() {
+        if (observer != null) observer.observe(null);
+        observer = null;
+        observedPage = null;
+    }
+    private void observePage(WebContents page) {
+        if (observedPage == page) return;
+        if (observedPage != null) {
+            stopObserving();
+            leaveRoute();
+        }
+        if (page == null) return;
+        observedPage = page;
+        observer = new WebContentsObserver(page) {
+            private void changed() {
+                if (active && this == observer) tickSoon(0);
+            }
+            @Override public void navigationEntryCommitted(LoadCommittedDetails details) { changed(); }
+            @Override public void mediaStartedPlaying() { changed(); }
+            @Override public void mediaStoppedPlaying() {
+                if (opened || !eligible.isEmpty()) changed();
+            }
+            @Override public void webContentsDestroyed() {
+                if (this != observer) return;
+                observer = null;
+                observedPage = menuPage = null;
+                leaveRoute();
+                tickSoon(150);
+            }
+        };
+    }
+    private void loadMenu() {
+        if (qualityMenu != null || readingMenu) return;
+        readingMenu = true;
+        WORKER.execute(() -> {
+            try (InputStream input = host.getAssets().open("shield-range.js")) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] block = new byte[4096];
+                for (int n; (n = input.read(block)) != -1;) bytes.write(block, 0, n);
+                qualityMenu = bytes.toString(StandardCharsets.UTF_8.name());
+                ui.post(() -> { if (active && (!eligible.isEmpty() || directState.getAsInt() != 0)) tickSoon(0); });
+            } catch (java.io.IOException ignored) {
+                // A host built without the optional menu still plays video.
+            }
+        });
+    }
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (!active) return;
             WebContents page = host.getActiveWebContents();
+            observePage(page);
+            if (webm != null) webm.accept(page, preferHdr);
+            if (page == null) { tickSoon(250); return; }
+            org.chromium.url.GURL url = page.getLastCommittedUrl();
+            String spec = url == null ? null : url.getSpec();
+            String next = watchId(spec);
+            boolean shorts = !next.isEmpty() && isShort(spec);
+            if (!route.equals(next) || shortForm != shorts) {
+                if (!route.isEmpty()) leaveRoute();
+                route = next;
+                shortForm = shorts;
+            }
             final int direct = directState.getAsInt();
             useDirect(direct);
+            final boolean enabled = direct != 0 || !eligible.isEmpty();
+            if (enabled) loadMenu();
+            // Until this ID has a real HDR track we only inspect a newly
+            // committed watch page or a video which just began playing.
+            if (!enabled) removeMenu();
+            if (!enabled && (route.isEmpty() || (route.equals(video) && pending == null && !opened))) {
+                if (webm != null) tickSoon(1000);
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            boolean starting = !showing && (opened || (pending != null && now - probeAt < 5000));
+            boolean followingKey = showing && now < transportUntil;
+            if (enabled) tickSoon(starting || followingKey ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
             final int seq = epoch;
-            if (page != null) {
-                String state = STATE + "(" + preferHdr + "," + hasHdrPicture()
-                        + "," + (qualityMenu != null) + ",'" + loginVideo + "','" + video
+            if (waitingPage == page && waitingDirect == direct && now < readUntil) {
+                readAgain = true;
+                return;
+            }
+            final int ticket = ++readTicket;
+            waitingPage = page;
+            waitingDirect = direct;
+            readAgain = false;
+            readUntil = now + 900;
+            ui.removeCallbacks(checkTimeout);
+            ui.postDelayed(checkTimeout, 900);
+            try {
+                String state = !enabled ? CHECK : STATE + "(" + preferHdr + "," + hasHdrPicture()
+                        + "," + (qualityMenu != null) + ",'" + loginVideo + "','" + eligible
                         + "'," + direct + ",'" + label + "')";
                 page.evaluateJavaScript(state, value -> {
+                    if (ticket != readTicket || waitingPage != page) return;
+                    waitingPage = null;
+                    ui.removeCallbacks(checkTimeout);
+                    if (readAgain) tickSoon(0);
                     if (!active || value == null || page != host.getActiveWebContents()) return;
-                    if ("\"install\"".equals(value)) {
+                    if (seq != epoch) return;
+                    if (enabled && "\"install\"".equals(value)) {
                         String script = qualityMenu;
                         if (script != null && page == host.getActiveWebContents()) {
+                            menuPage = page;
                             page.evaluateJavaScript(script, null);
                             tickSoon(0);
                         }
                         return;
                     }
-                    if ("\"HDR\"".equals(value) || "\"SDR\"".equals(value)) {
+                    if (enabled && ("\"HDR\"".equals(value) || "\"SDR\"".equals(value))) {
                         chooseRange("\"HDR\"".equals(value));
-                    } else if (seq == epoch && direct == 0 && !useDirect(directState.getAsInt())) {
+                    } else if (direct == 0 && !useDirect(directState.getAsInt())) {
                         update(value);
                     }
                 });
+            } catch (RuntimeException gone) {
+                // The tab can close between getActiveWebContents and evaluation.
+                if (ticket == readTicket) forgetRead();
             }
-            long now = SystemClock.uptimeMillis();
-            boolean starting = !showing && (opened || (pending != null && now - probeAt < 5000));
-            boolean followingKey = showing && now < transportUntil;
-            ui.postDelayed(this, starting || followingKey ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
         }
     };
     public ShieldHdr(CobaltActivity host) {
@@ -133,18 +299,9 @@ public final class ShieldHdr {
     ShieldHdr(CobaltActivity host, IntSupplier directState) {
         this.host = host;
         this.directState = directState;
+        webm = webmExtension(host);
         range = host.getSharedPreferences("shield-video", 0);
         preferHdr = range.getBoolean("prefer-hdr", true);
-        WORKER.execute(() -> {
-            try (InputStream input = host.getAssets().open("shield-range.js")) {
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                byte[] block = new byte[4096];
-                for (int n; (n = input.read(block)) != -1;) bytes.write(block, 0, n);
-                qualityMenu = bytes.toString(StandardCharsets.UTF_8.name());
-            } catch (java.io.IOException ignored) {
-                // A host built without the optional menu still plays video.
-            }
-        });
     }
     private boolean hasHdrPicture() { return showing && !label.isEmpty(); }
     private void chooseRange(boolean hdr) {
@@ -152,8 +309,9 @@ public final class ShieldHdr {
         if (hdr == preferHdr && (!hdr || hasHdrPicture() || pending != null || opened || directState.getAsInt() != 0)) return;
         preferHdr = hdr;
         range.edit().putBoolean("prefer-hdr", hdr).apply();
+        if (webm != null && !hdr) webm.accept(null, false);
         clear();
-        video = "";
+        video = hdr ? "" : eligible;
         fastUntil = SystemClock.uptimeMillis() + 3500;
         tickSoon(0);
         Log.i("ShieldHDR", "Preferred range " + (hdr ? "HDR" : "SDR"));
@@ -161,25 +319,18 @@ public final class ShieldHdr {
     public void resume() {
         if (active) return; // A translucent settings panel only took focus.
         active = true;
-        fastUntil = SystemClock.uptimeMillis() + 3500;
-        tickSoon(150);
-        if (!preferHdr) return;
-        // Warm the GPU while YouTube loads. The provider does no network
-        // work and allocates no pictures until a compatible video is found.
-        WORKER.execute(() -> {
-            try {
-                host.getContentResolver().call(PROVIDER, "warm", null, null);
-            } catch (Exception ignored) { /* The companion is optional. */ }
-        });
+        tickSoon(0);
     }
     public void pause() {
         active = false;
+        stopObserving();
+        if (webm != null) webm.accept(null, false);
         ui.removeCallbacks(tick);
-        clear();
-        video = "";
+        leaveRoute();
     }
     // Observe navigation without consuming or replaying any part of the key sequence.
     public boolean key(KeyEvent event) {
+        if (!active || (eligible.isEmpty() && directState.getAsInt() == 0)) return false;
         switch (event.getKeyCode()) {
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
@@ -210,9 +361,6 @@ public final class ShieldHdr {
                     if (showing) transportUntil = recentInput + 650;
                     tickSoon(40);
                 }
-                ui.removeCallbacks(refreshBadge);
-                if (showing && event.getAction() == KeyEvent.ACTION_UP)
-                    ui.postDelayed(refreshBadge, 280);
                 break;
         }
         return false;
@@ -220,30 +368,44 @@ public final class ShieldHdr {
 
     private static final java.util.regex.Pattern QUALITY_LABEL = java.util.regex.Pattern.compile("[a-zA-Z0-9 .-]{0,48}");
     private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[012]:[0-9]{1,5}\"");
+    // This read has no side effects and runs once per new watch ID. A
+    // navigation can precede creation of the video element. In that case
+    // mediaStartedPlaying provides the next opportunity without a timer.
+    private static final String CHECK =
+        "(()=>{const id=(location.href.match(/(?:[?&]v=|[/]shorts[/])([a-zA-Z0-9_-]{11})(?=[&#?/]|$)/)||[])[1];"+
+        "if(!id)return '';const v=location.href.includes('/shorts')?(()=>{const all=document.querySelectorAll('video');if(all.length===1)return all[0];const live=Array.from(all).filter(x=>!x.paused&&!x.ended);return live.length===1?live[0]:null})():document.querySelector('video');"+
+        "if(!v||v.ended||document.querySelector('.html5-video-player')?.classList.contains('ad-showing'))return '';"+
+        "return [id,Math.max(0,Math.round(v.currentTime*1000)),+(!v.paused&&v.readyState>=2),"+
+        "Math.round(v.playbackRate*1000)].join(':')})()";
     private static final String STATE =
-        "((prefer,hdr,install,loginVideo,owner,direct,source)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
-        "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
+        "((prefer,hdr,install,loginVideo,owner,direct,source)=>{const v=location.href.includes('/shorts')?(()=>{const all=document.querySelectorAll('video');if(all.length===1)return all[0];const live=Array.from(all).filter(x=>!x.paused&&!x.ended);return live.length===1?live[0]:null})():document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
+        "const id=(location.href.match(/(?:[?&]v=|[/]shorts[/])([a-zA-Z0-9_-]{11})(?=[&#?/]|$)/)||[])[1];"+
         "const valid=id&&v&&!v.ended&&!p?.classList.contains('ad-showing');"+
         "const current=valid&&v.readyState>=2;"+
         "const picture=!current||direct===1?null:direct===2||!!(hdr&&owner===id);"+
         "const blocked=!!(prefer&&valid&&!direct&&!picture&&loginVideo===id);"+
-        "let action='';try{action=window.__shieldRange?.sync(prefer,picture,blocked,!!direct,picture&&!direct?source:'')||''}catch(_){}"+
+        "if(!valid||(!direct&&owner!==id)){window.__shieldRange?.detach?.();return ''}"+
+        "let action='';try{action=window.__shieldRange?.sync(prefer,picture,blocked,!!direct,picture&&!direct?source:'',id)||''}catch(_){}"+
         "if(action==='HDR'||action==='SDR')return action;"+
-        "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
-        "window.__shieldRangeTried=true;return 'install'}"+
-        "if(direct||!prefer||!valid)return '';"+
+        // A discarded page callback must not suppress installation forever.
+        "if(install&&!window.__shieldRange&&performance.now()>=(window.__shieldRangeNext||0)){"+
+        "window.__shieldRangeNext=performance.now()+1500;return 'install'}"+
+        "if(direct||!prefer)return '';"+
         "const pos=Math.max(0,Math.round(v.currentTime*1000));"+
         "const loading=pos===0&&v.readyState<2&&(!v.paused||(v.autoplay&&v.readyState===0));"+
         "return [id,pos,loading?2:+(!v.paused&&v.readyState>=2),"+
         "Math.round(v.playbackRate*1000)].join(':')})";
 
     private void update(String value) {
-        if (!preferHdr) return;
         if (value == null || !STATE_REPLY.matcher(value).matches()) {
-            if (!video.isEmpty()) { clear(); video = ""; }
+            if (opened || showing) {
+                clear();
+                video = "";
+            }
             return;
         }
         String[] parts = value.substring(1, value.length()-1).split(":");
+        if (!route.equals(parts[0])) return;
         boolean playing = "1".equals(parts[2]);
         if (!video.equals(parts[0])) {
             clear();
@@ -255,8 +417,12 @@ public final class ShieldHdr {
             video = parts[0];
             session = Long.toHexString(System.nanoTime());
             probeAt = SystemClock.uptimeMillis();
-            request("hdr", playing && SystemClock.uptimeMillis() >= openAfter ? clock(parts) : new Bundle());
+            Bundle info = preferHdr && playing && SystemClock.uptimeMillis() >= openAfter ? clock(parts) : new Bundle();
+            if (shortForm) info.putBoolean("short", true);
+            if (!preferHdr) info.putBoolean("infoOnly", true);
+            request("hdr", info);
         }
+        if (!preferHdr) return;
         // Only a new decoder waits for the remote to settle. An active one keeps
         // following the player's clock through menu navigation, pauses and seeks.
         if (!opened) {
@@ -283,6 +449,8 @@ public final class ShieldHdr {
             if (!holder.getSurface().isValid()) return;
             Bundle data = new Bundle();
             data.putParcelable("surface", holder.getSurface());
+            data.putParcelable("onReady", new ReadySignal(this).forProvider());
+            if (shortForm) data.putBoolean("short", true);
             data.putInt("width", pending.getInt("width"));
             data.putInt("height", pending.getInt("height"));
             request("open", data);
@@ -292,6 +460,39 @@ public final class ShieldHdr {
         Bundle args = clock(parts);
         args.putBoolean("menu", !host.hasWindowFocus() || SystemClock.uptimeMillis() - recentInput < 6500);
         request("sync", args);
+    }
+
+    // A provider sync posts work to the decoder's main thread. When that
+    // work qualifies the first picture, sample the page again immediately.
+    // A signal alone must never reveal a surface or set the quality label.
+    static final class ReadySignal extends ResultReceiver {
+        private final java.lang.ref.WeakReference<ShieldHdr> owner;
+        private final int generation;
+        ReadySignal(ShieldHdr hook) {
+            super(hook.ui);
+            owner = new java.lang.ref.WeakReference<>(hook);
+            generation = hook.epoch;
+        }
+        // Only the boot class is present in both APKs. A Bundle written
+        // with the local subclass name cannot be read by the provider.
+        ResultReceiver forProvider() {
+            Parcel parcel = Parcel.obtain();
+            try {
+                writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                return ResultReceiver.CREATOR.createFromParcel(parcel);
+            } finally {
+                parcel.recycle();
+            }
+        }
+        @Override protected void onReceiveResult(int code, Bundle data) {
+            ShieldHdr hook = owner.get();
+            if (code == 1 && hook != null && hook.active && hook.opened && !hook.showing
+                    && hook.epoch == generation && hook.directState.getAsInt() == 0) {
+                owner.clear();
+                hook.tickSoon(0);
+            }
+        }
     }
 
     private Bundle clock(String[] parts) {
@@ -320,7 +521,7 @@ public final class ShieldHdr {
                 // The optional decoder can be stopped or updated during playback.
             }
             if (method.equals("close") || reply == null ||
-                (method.equals("hdr") && !reply.getBoolean("hdr"))) {
+                (method.equals("hdr") && (!reply.getBoolean("hdr") || data.getBoolean("infoOnly")))) {
                 if (connection != null) connection.close();
                 connection = null;
             }
@@ -344,13 +545,17 @@ public final class ShieldHdr {
                     return;
                 }
                 // Only the ID from the validated current page enters STATE.
-                if (method.equals("hdr") && result.getBoolean("loginRequired")) {
+                if (method.equals("hdr") && !result.getBoolean("hdr")) {
+                    session = "";
+                    if (!eligible.equals(id) || !result.getBoolean("loginRequired")) return;
                     loginVideo = id;
                     tickSoon(0);
                     return;
                 }
                 if (method.equals("hdr") && result.getBoolean("hdr")) {
-                    pending = result;
+                    eligible = id;
+                    pending = preferHdr ? result : null;
+                    if (!preferHdr) session = "";
                     Log.i("ShieldHDR", "HDR stream found in " + (SystemClock.uptimeMillis() - probeAt) + "ms");
                     tickSoon(0);
                 } else if (method.equals("sync")) {
@@ -363,7 +568,7 @@ public final class ShieldHdr {
                         if (!showing || label.isEmpty())
                             Log.i("ShieldHDR", "HDR layer visible " + (SystemClock.uptimeMillis() - probeAt) + "ms after detection");
                         label = next;
-                        quality();
+                        tickSoon(0);
                     }
                 }
             });
@@ -405,7 +610,7 @@ public final class ShieldHdr {
 
     private void createLayer(int width, int height) {
         FrameLayout root = host.findViewById(android.R.id.content);
-        if (android.os.Build.VERSION.SDK_INT < 30 || root == null || height <= 0) {
+        if (android.os.Build.VERSION.SDK_INT < 30 || root == null || width <= 0 || height <= 0) {
             clear();
             return;
         }
@@ -423,15 +628,15 @@ public final class ShieldHdr {
         output.setClickable(false);
         SurfaceHolder holder = output.getHolder();
         output.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        final int bufferH = Math.min(height, host.getWindowManager().getDefaultDisplay().getMode().getPhysicalHeight());
-        final int bufferW = width > 0 ? width * bufferH / height : (bufferH*16/9 + 1) & ~1;
-        pending.putInt("width", bufferW);
-        pending.putInt("height", bufferH);
+        // Decode the full track even when a portrait buffer is taller than
+        // the TV. Only the destination rectangle is scaled to fit Cobalt.
+        contentWidth = width;
+        contentHeight = height;
         // The video is fully opaque. Let SurfaceFlinger cull the SDR surface
         // underneath. The producer still specifies 10-bit RGB on the buffer
         // queue and verifies the HDR dataspace before showing any pictures.
         holder.setFormat(PixelFormat.RGBX_8888);
-        holder.setFixedSize(bufferW, bufferH);
+        holder.setFixedSize(width, height);
         holder.addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 if (layer != output) return;
@@ -452,32 +657,18 @@ public final class ShieldHdr {
         FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) layer.getLayoutParams();
         int w = source.getWidth(), h = source.getHeight();
         int x = source.getLeft(), y = source.getTop();
+        if (shortForm && w > 0 && h > 0 && contentWidth > 0 && contentHeight > 0) {
+            int fitW = Math.min(w, (int) Math.round((double) h * contentWidth / contentHeight));
+            int fitH = Math.min(h, (int) Math.round((double) w * contentHeight / contentWidth));
+            x += (w - fitW) / 2;
+            y += (h - fitH) / 2;
+            w = fitW;
+            h = fitH;
+        }
         if (w > 0 && h > 0 && (p.width != w || p.height != h || p.leftMargin != x || p.topMargin != y)) {
             p.width = w; p.height = h; p.leftMargin = x; p.topMargin = y;
             layer.setLayoutParams(p);
         }
-    }
-
-    // Refresh on input idle and label changes only. A pseudo-element keeps the
-    // original text, node order and focus targets intact when YouTube recycles rows.
-    private void quality() {
-        WebContents page = host.getActiveWebContents();
-        if (page == null) return;
-        page.evaluateJavaScript("(()=>{const a='"+label+"',attr='data-shield-hdr';"+
-            "let style=document.getElementById('shield-hdr-style');"+
-            "const old=document.querySelector('[data-shield-hdr]');"+
-            "if(old&&(!a||old.textContent.trim()!=='Quality'))old.removeAttribute(attr);"+
-            "if(!a){style?.remove();return;}"+
-            "const menus=document.querySelectorAll('ytlr-side-panel,ytlr-settings-menu,ytlr-menu,"+
-            "ytlr-dialog,[role=dialog],[role=menu],[role=menuitem],[role=listbox],.zylon-focus');"+
-            "for(const menu of menus){const t=document.createTreeWalker(menu,4);let n;"+
-            "while(n=t.nextNode()){if(n.nodeValue.trim()!=='Quality')continue;const e=n.parentElement;"+
-            "if(!e||e.closest('[aria-hidden=true]'))continue;"+
-            "if(!style){style=document.createElement('style');style.id='shield-hdr-style';"+
-            "style.textContent='[data-shield-hdr]::after{content:attr(data-shield-hdr);pointer-events:none}';"+
-            "document.head.appendChild(style)}"+
-            "if(old&&old!==e)old.removeAttribute(attr);"+
-            "if(e.getAttribute(attr)!==' · '+a)e.setAttribute(attr,' · '+a);return;}}})()", null);
     }
 
     private void clear() {
@@ -488,7 +679,6 @@ public final class ShieldHdr {
         pending = null;
         waitingForSurface = -1;
         opened = false;
-        ui.removeCallbacks(refreshBadge);
         if (showing) swap(false);
         showing = false;
         if (source != null) {
@@ -496,7 +686,7 @@ public final class ShieldHdr {
             source.removeOnAttachStateChangeListener(attachment);
             source = null;
         }
-        if (!label.isEmpty()) { label = ""; quality(); }
+        label = "";
         if (layer != null) {
             SurfaceView old = layer;
             layer = null;
