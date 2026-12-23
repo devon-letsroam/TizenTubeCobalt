@@ -514,6 +514,40 @@ static av_always_inline void tr_inter(TrTile *t, int k, uint32_t a, uint32_t b, 
     t->next[k] = p + 4;
 }
 
+// A single-reference tile whose entire footprint is in one plane can
+// use the same precomputed gather centers and tap indices as a 32x32.
+// Only those commands enter the small direct spans. Keep the general
+// format for borders, compound motion, and any spill into a batch.
+static av_always_inline void tr_small(TrTile *t, int visible_width, int k, uint32_t a,
+                                      uint32_t mv0, uint32_t mv1, uint32_t residual)
+{
+    if (k >= 2) {
+        tr_inter(t, k, a, mv0, mv1, residual);
+        return;
+    }
+    if (t->next[k] < t->end[k] && ((a >> 26) & 3) == 3) {
+        int x = a & 4095, y = (a >> 12) & 4095;
+        int uv = y >= t->height, scale = uv ? 1 : 2;
+        int mx = (int16_t)mv0 * scale, my = (int16_t)(mv0 >> 16) * scale;
+        int px = mx & 15, py = my & 15;
+        int sx = x + (mx >> 4) - (px ? 3 : 0), sy = y + (my >> 4) - (py ? 3 : 0);
+        int left = uv && x >= t->width / 2 ? t->width / 2 : 0;
+        int top = uv ? t->height : 0;
+        int size = 4 << k;
+        if (sx >= left && sy >= top &&
+            sx + size + (px ? 8 : 0) <= left + (visible_width >> uv) &&
+            sy + size + (py ? 8 : 0) <= top + (t->height >> uv)) {
+            int kernel = a >> 28;
+            mv0 = (sx + 1) | ((sy + 1) << 16);
+            mv1 = (px ? 2 * (kernel * 16 + px) : 0) |
+                 ((py ? 2 * (kernel * 16 + py) : 0) << 8);
+            tr_inter(t, k, a, mv0, mv1, residual);
+            return;
+        }
+    }
+    tr_emit(t, k, a, mv0, mv1, residual);
+}
+
 // Common inter case. All partitions share one (or one pair of) motion
 // vectors. Large transforms already match the payload shape, so avoid
 // generic transform indexing and residual subdivision.
@@ -555,7 +589,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
         int d = 4 << batch;
         for (int y = 0; y < h; y += d)
             for (int x = 0; x < w; x += d)
-                tr_inter(t, batch, origin + (y << 12) + x, mv0, mv1, 0);
+                tr_small(t, td->s->w, batch, origin + (y << 12) + x, mv0, mv1, 0);
         return 0;
     }
 
@@ -683,7 +717,7 @@ static int tr_record(VP9TileData *td)
                             payload = ((r & 0xffffff) + (sample >> (1 + packed))) |
                                       (side << 24) | ((uint32_t)packed << 31);
                         }
-                        tr_inter(t, batch, flags | (ox + i) | ((oy + j) << 12),
+                        tr_small(t, s->w, batch, flags | (ox + i) | ((oy + j) << 12),
                                 mv0, mv1, payload);
                     }
                 }

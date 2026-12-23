@@ -7,7 +7,7 @@
 
 // Compile this source twice. The strip pipeline uses only registers.
 // A separate tile pipeline keeps the 16x16 transpose in shared memory.
-#ifdef FILTER_STRIPS
+#if defined(FILTER_STRIPS) || defined(FILTER_8X8)
 layout(local_size_x = 64) in;
 const bool useTiles = false;
 #else
@@ -20,6 +20,8 @@ layout(push_constant) uniform Params {
     int width, height, first, count, p0, p1, p2, p3;
 };
 
+// Return one dirty bit per four samples (left far, left near,
+// right near, right far). Unchanged samples already reside in the image.
 int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
           int span, int level) {
     int limit = level;
@@ -65,7 +67,9 @@ int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
             l = ivec4(dd.x, cc.x, bb.x, aa.x);
             r = ivec4(aa.y, bb.y, cc.y, dd.y);
             rfar.xyz = ivec3(ee.y, ff.y, gg.y);
-            return 2;
+            ivec2 lo=(aa^a)|(bb^b)|(cc^c)|(dd^d);
+            ivec2 hi=(ee^e)|(ff^f)|(gg^g);
+            return int(hi.x!=0)|(int(lo.x!=0)<<1)|(int(lo.y!=0)<<2)|(int(hi.y!=0)<<3);
         } else {
             sum = ivec2(sum.x + sum.y + 4) - d.yx;
             ivec2 aa = (sum + a) >> 3;
@@ -75,8 +79,9 @@ int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
             ivec2 cc = (sum + c) >> 3;
             l.yzw = ivec3(cc.x, bb.x, aa.x);
             r.xyz = ivec3(aa.y, bb.y, cc.y);
+            ivec2 modified=(aa^a)|(bb^b)|(cc^c);
+            return (int(modified.x!=0)<<1)|(int(modified.y!=0)<<2);
         }
-        return 1;
     }
 
     bool hev = max(nearDiff.x, nearDiff.y) > (level >> 4) * 4;
@@ -91,7 +96,7 @@ int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
         l.z = clamp(b.x + halfDelta, 0, 1023);
         r.y = clamp(b.y - halfDelta, 0, 1023);
     }
-    return int((p | q) != 0);
+    return (int((l.w!=a.x)||(l.z!=b.x))<<1)|(int((r.x!=a.y)||(r.y!=b.y))<<2);
 }
 
 layout(binding = 5) uniform sampler2D normalizedFrame;
@@ -166,9 +171,13 @@ void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool at
         ivec2 at=origin+8*i*stepXY;
         uint cur=subgroupShuffle(descriptor,(gl_SubgroupInvocationID&~7u)|uint(i));
         int level=int(cur>>26);
-        bool outer=(cur&0x010101u)!=0u;
+        uint taps=cur&0x010101u;
+        bool second=(taps&0x010100u)==0x010100u;
+        bool first=(taps&1u)!=0u && taps!=1u && !second;
+        bool outer=taps!=0u && !((lane&4)==0?first:second);
         bool inner=(cur&0x01000000u)!=0u;
-        bool wide=(cur&1u)!=0u;
+        bool wide=taps==1u;
+        bool mid=(taps&256u)!=0u && taps!=0x010101u;
         int changed=0;
         ivec4 a=pixels(at,stepXY);
         ivec4 b=ivec4(0);
@@ -178,17 +187,17 @@ void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool at
                 l=pixels(at-4*stepXY,stepXY);
                 if (wide) lf=pixels(at-8*stepXY,stepXY);
             }
-            changed=edge(lf,l,a,b,wide?16:(cur&256u)!=0u?8:4,level);
+            changed=edge(lf,l,a,b,wide?16:mid?8:4,level);
         }
-        if (pending>0 || changed==2) store4(at-8*stepXY,stepXY,lf);
-        if (pending==2 || changed>0) store4(at-4*stepXY,stepXY,l);
+        if (((pending|changed)&1)!=0) store4(at-8*stepXY,stepXY,lf);
+        if (((pending|changed)&2)!=0) store4(at-4*stepXY,stepXY,l);
         if (inner) {
             ivec4 unused0=ivec4(0),unused1=ivec4(0);
-            if (edge(unused0,a,b,unused1,4,level)!=0) changed=2;
+            changed|=edge(unused0,a,b,unused1,4,level)<<1;
         }
-        if (!adjacent && changed>0) store4(at,stepXY,a);
-        if (!adjacent && changed==2) store4(at+4*stepXY,stepXY,b);
-        pending=adjacent?changed:0;
+        if (!adjacent && (changed&4)!=0) store4(at,stepXY,a);
+        if (!adjacent && (changed&8)!=0) store4(at+4*stepXY,stepXY,b);
+        pending=adjacent?changed>>2:0;
         have=adjacent;
         lf=a;
         l=b;
@@ -304,21 +313,118 @@ void tiles() {
             subgroupMemoryBarrierShared(); subgroupBarrier();
         }
         loadTile(base,sub,true,a,b,c,d);
-        if (!edgeX || sub >= 8) wideFilter(a,b,c,d,horizontal);
-        change = 2;
+        int restored=0;
+        if (!edgeX || sub>=8) restored=wideFilter(a,b,c,d,horizontal);
+        // Each nibble tracks one group of four rows. Collect this
+        // transposed write mask while the horizontal pass runs.
+        int cover=change<<(4*(sub>>2));
+        cover|=subgroupShuffleXor(cover,1u);
+        cover|=subgroupShuffleXor(cover,2u);
+        cover|=subgroupShuffleXor(cover,4u);
+        cover|=subgroupShuffleXor(cover,8u);
+        cover>>=sub>>2;
+        change=edgeX?15:restored|(cover&1)|((cover>>3)&2)|((cover>>6)&4)|((cover>>9)&8);
         stepXY = ivec2(0,1);
         src = origin + ivec2(sub,0);
     }
-    if (change == 2) {
-        store4(src, stepXY, a);
-        store4(src+12*stepXY, stepXY, d);
-    }
-    if (change > 0) {
-        store4(src+4*stepXY, stepXY, b);
-        store4(src+8*stepXY, stepXY, c);
-    }
+    if ((change&1)!=0) store4(src,stepXY,a);
+    if ((change&2)!=0) store4(src+4*stepXY,stepXY,b);
+    if ((change&4)!=0) store4(src+8*stepXY,stepXY,c);
+    if ((change&8)!=0) store4(src+12*stepXY,stepXY,d);
 }
 
+#ifdef FILTER_8X8
+// Four consecutive 8x8 tiles share each warp. XOR swizzling makes
+// both row writes and column reads visit distinct shared-memory banks.
+shared int transposed[8*64];
+void put8(int base,int lane,bool rows,ivec4 a,ivec4 b) {
+    int start=base+(rows?0:32*lane);
+    int step=rows?32:0;
+    transposed[start+0*step+(lane^0)]=a[0];
+    transposed[start+1*step+(lane^1)]=a[1];
+    transposed[start+2*step+(lane^2)]=a[2];
+    transposed[start+3*step+(lane^3)]=a[3];
+    transposed[start+4*step+(lane^4)]=b[0];
+    transposed[start+5*step+(lane^5)]=b[1];
+    transposed[start+6*step+(lane^6)]=b[2];
+    transposed[start+7*step+(lane^7)]=b[3];
+}
+void get8(int base,int lane,bool rows,out ivec4 a,out ivec4 b) {
+    int start=base+(rows?0:32*lane);
+    int step=rows?32:0;
+    a[0]=transposed[start+0*step+(lane^0)];
+    a[1]=transposed[start+1*step+(lane^1)];
+    a[2]=transposed[start+2*step+(lane^2)];
+    a[3]=transposed[start+3*step+(lane^3)];
+    b[0]=transposed[start+4*step+(lane^4)];
+    b[1]=transposed[start+5*step+(lane^5)];
+    b[2]=transposed[start+6*step+(lane^6)];
+    b[3]=transposed[start+7*step+(lane^7)];
+}
+int tap8(inout ivec4 a,inout ivec4 b,int level) {
+    ivec4 u=ivec4(0),v=ivec4(0);
+    return edge(u,a,b,v,8>>(level>>6),level&63);
+}
+void narrowTiles(){
+    int lane=int(gl_SubgroupInvocationID)&7;
+    int group=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID)>>3;
+    int i=int(gl_WorkGroupID.x)*8+group;
+    if(i>=count)return;
+    uint cmd=data[first+i];
+    int x=int(cmd&511u),y=int((cmd>>9)&511u);
+    int ss=int(cmd>>18)&1;
+    int c=(x<<ss)&7,r=(y<<ss)&7,scale=1<<ss;
+    int sb=p1+48*((y>>(3-ss))*((width+63)>>6)+(x>>(3-ss)));
+    int top=sb-(r==0?((width+63)>>6)*48:0);
+    int left=sb-(c==0?48:0);
+    int vSource=lane<4?top:sb;
+    int hSource=lane<4?left:sb;
+    int vr=(r-(lane<4?scale:0))&7,hc=(c-(lane<4?scale:0))&7;
+    int vertical=int(data[vSource+2*vr+(c>>2)]>>(8*(c&3)))&63;
+    int horizontal=int(data[hSource+2*r+(hc>>2)]>>(8*(hc&3)))&63;
+    int bits=int(cmd>>20)>>(lane>>2);
+    vertical|=(bits&1)<<6;
+    horizontal|=(bits&4)<<4;
+    int mode=c!=0?0:r!=0?1:2;
+    ivec2 origin=ivec2(8*x-4+((int(cmd>>19)&1)*(width>>1)),8*y-4+ss*height);
+    ivec2 p=origin+ivec2(0,lane);
+    ivec4 a=pixels(p,ivec2(1,0));
+    ivec4 b=pixels(p+ivec2(4,0),ivec2(1,0));
+    bool early=mode==0||(mode==2&&lane<4);
+    int before=0;
+    if(early)before=tap8(a,b,vertical);
+    int base=(group>>2)*256+(group&3)*8;
+    put8(base,lane,false,a,b);
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    if(mode!=0) {
+        if(lane<4){
+            get8(base,lane,true,a,b);
+            tap8(a,b,horizontal);
+            put8(base,lane,true,a,b);
+        }
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        if(!early){
+            get8(base,lane,false,a,b);
+            tap8(a,b,vertical);
+            put8(base,lane,false,a,b);
+        }
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+    }
+    get8(base,lane,true,a,b);
+    int after=0;
+    if(mode==0||lane>=4)after=tap8(a,b,horizontal);
+    int cover=before<<((lane>>2)*2);
+    cover|=subgroupShuffleXor(cover,1u);
+    cover|=subgroupShuffleXor(cover,2u);
+    cover|=subgroupShuffleXor(cover,4u);
+    cover>>=lane>>2;
+    p=origin+ivec2(lane,0);
+    if(mode!=0||((cover|after)&2)!=0)store4(p,ivec2(0,1),a);
+    if(mode!=0||((cover>>1|after)&4)!=0)store4(p+ivec2(0,4),ivec2(0,1),b);
+}
+
+void main() { narrowTiles(); }
+#else
 void main() {
     if (useTiles) {
         tiles();
@@ -340,3 +446,4 @@ void main() {
     ivec2 dims=min(ivec2(side),size-origin);
     line(sbBase,ss,sb,dims,lane,rows,rows?row==0:col==0,cmd>>18);
 }
+#endif

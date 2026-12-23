@@ -26,6 +26,12 @@ for name in inter4 inter8 inter16 intra filter output large; do
 done
 "$shaders/glslc" -O --target-env=vulkan1.1 -DFILTER_STRIPS "$src/filter.comp" -o strips.spv
 "$shaders/spirv-val" --target-env vulkan1.1 strips.spv
+"$shaders/glslc" -O --target-env=vulkan1.1 -DFILTER_8X8 "$src/filter.comp" -o narrow.spv
+"$shaders/spirv-val" --target-env vulkan1.1 narrow.spv
+for n in 4 8; do
+    "$shaders/glslc" -O --target-env=vulkan1.1 -DTILE="$n" -DDIRECT_INTER "$src/inter.comp" -o "direct$n.spv"
+    "$shaders/spirv-val" --target-env vulkan1.1 "direct$n.spv"
+done
 for name in translate_frame translate_block; do
     "$cc" "${common[@]}" -Wno-switch -std=c17 -fPIC -DPIC -D_ISOC11_SOURCE \
         -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -I"$libs/config" -I"$ff" \

@@ -1,0 +1,9 @@
+// Include the host stubs and hook in the companion's local test sources only.
+def root = new File(System.getProperty('shield.bridge'))
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.pluginManager.withPlugin('com.android.application') {
+            project.android.sourceSets.test.java.srcDirs(new File(root, 'bridge'), new File(root, 'tests'))
+        }
+    }
+}

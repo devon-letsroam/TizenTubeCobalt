@@ -63,13 +63,16 @@ struct WaveFilters {
                 uint64_t next=0;
                 auto bottom=zero;
                 unsigned hAll=0,hBottom=0,hLast=0;
-                unsigned outH=(m[8]|(m[8]>>8)|(m[8]>>16))&valid;
+                // The shader suppresses only the outer edge at the frame boundary.
+                // Drop such jobs before constructing any dependencies.
+                unsigned outH=by?(m[8]|(m[8]>>8)|(m[8]>>16))&valid:0;
+                unsigned validV=bx?valid:valid&~1u;
                 auto firstRank=vand_u8(cells(outH),above[bx]);
                 auto bodyRank=zero;
                 unsigned separate=0,other=0;
                 for(int y=0;y<8;y+=step) {
                     unsigned v=m[y],h=m[y+8];
-                    unsigned outV=(v|(v>>8)|(v>>16))&valid;
+                    unsigned outV=(v|(v>>8)|(v>>16))&validV;
                     unsigned inV=(ss?v>>17:v>>24)&valid;
                     unsigned inH=(ss?m[y+9]>>16:h>>24)&valid;
                     hBottom=outH|inH;
@@ -80,7 +83,7 @@ struct WaveFilters {
                     // An outer edge in cell 1 reads back into cell 0.
                     // It overlaps if either edge is wide (low byte),
                     // or if cell 0 has its own inner edge.
-                    if (!y) separate=hBottom&~(outH&(h|n|inH));
+                    if (!y) separate=hBottom&~(outH&((h&~((h>>8)|(h>>16)))|(n&~((n>>8)|(n>>16)))|inH));
                     else other|=hBottom;
                     if(horizontal&last) hLast|=1u<<y;
                     unsigned vertical=outV|inV|(outV>>step);
@@ -90,7 +93,7 @@ struct WaveFilters {
                     // Only the first cell can depend on the left
                     // superblock. Find the earliest disjoint boundary.
                     // If none exists, prefix is all ones.
-                    unsigned wide=v&valid;
+                    unsigned wide=v&~((v>>8)|(v>>16))&validV;
                     unsigned cut=valid & ~1u & ~(outV&(wide|((wide|inV)<<step)));
                     unsigned prefix=(cut&-cut)-1u;
                     int lastRank=rank;

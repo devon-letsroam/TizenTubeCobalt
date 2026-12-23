@@ -78,18 +78,46 @@ vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, ve
 vec4 down(vec4 a, int j, int k) {
 #if TILE == 16
     vec4 b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
-#else
-    // For each retained output, j..j+4*W are in this same job.
-    // The helper lanes also participate and discard their result.
-    uint lane=gl_SubgroupInvocationID;
-    vec4 b=subgroupShuffle(a,(lane+W)&31u);
-    vec4 c=subgroupShuffle(a,(lane+2u*W)&31u);
-    vec4 d=subgroupShuffle(a,(lane+3u*W)&31u);
-    vec4 e=subgroupShuffleXor(a,4u*W);
-#endif
     return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
                    c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
+#else
+    // Split the vertical dot product across two groups of lanes.
+    // Inputs have already rounded to whole 10-bit samples, so both
+    // four-tap partials and the final sum are exact multiples of 1/128.
+    uint lane=gl_SubgroupInvocationID;
+#if TILE==4
+    vec4 b=subgroupShuffle(a,(lane+2u)&31u);
+    vec2 c=subgroupShuffle(a.xy,(lane+4u)&31u);
+    if (j>=8) return vec4(0);
+    const uint gap=4u;
+#else
+    uint p=(lane&15u)+((lane&16u)>>1);
+    vec4 b=subgroupShuffle(a,p+4u);
+    vec2 c=subgroupShuffle(a.xy,p+8u);
+    a=subgroupShuffle(a,p);
+    const uint gap=16u;
+#endif
+    vec4 w=taps[k/4+int((lane&gap)!=0u)];
+    vec4 partial=a*w.x+vec4(a.zw,b.xy)*w.y+b*w.z+vec4(b.zw,c)*w.w;
+    return clamp(partial+subgroupShuffleXor(partial,gap)+0.5,0.0,1023.0);
+#endif
 }
+
+#ifdef DIRECT_INTER
+// Precomputed commands already include the gather-center offset.
+ivec4 interior(int index, ivec2 origin, int cx, int cy, int lane) {
+    if (cy==0 && lane>=W*W) return ivec4(0);
+    vec2 invSize=1.0 / vec2(width,height*3/2);
+    ivec2 p=origin+2*ivec2(lane%W,lane/W);
+    vec4 a=gatherAt(index,vec2(p)*invSize).wzxy;
+    if (cx!=0) {
+        vec4 e=gatherAt(index,vec2(p+ivec2(8,0))*invSize).wzxy;
+        a=across(a,e,cx*4,index,p-1,ivec2(0),ivec2(0),invSize,true);
+    } else a=a*65535.0+0.5;
+    if (cy==0) return ivec4(a);
+    return ivec4(down(floor(a),lane,cy*4));
+}
+#endif
 
 ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high, bool uv, int lane) {
     ivec2 stepXY=2*ivec2(lane%W,lane/W);
@@ -134,19 +162,27 @@ void main() {
     ivec2 pos = ivec2(a&4095u, (a>>12)&4095u);
     int kernel = int(a>>28);
     int refA = int((a>>24)&3u), refB = int((a>>26)&3u);
-    bool uv = pos.y>=height;
-    ivec2 extent = ivec2(width,height)/(uv?2:1);
-    ivec2 low = uv ? ivec2(pos.x>=extent.x?extent.x:0,height) : ivec2(0);
-    // The right edge may be rounded up in the stored picture only.
-    ivec2 high = low + ivec2(p0,height)/(uv?2:1) - 1;
-    ivec4 value = predict(refA,cmd.y,kernel,pos,low,high,uv,lane);
-    if (refB!=3) {
+    ivec4 value;
+#ifdef DIRECT_INTER
+    ivec2 origin=ivec2(cmd.y&65535u,cmd.y>>16);
+    value=interior(refA,origin,int(cmd.z&255u),int(cmd.z>>8),lane);
+#else
+    {
+        bool uv = pos.y>=height;
+        ivec2 extent = ivec2(width,height)/(uv?2:1);
+        ivec2 low = uv ? ivec2(pos.x>=extent.x?extent.x:0,height) : ivec2(0);
+        // The right edge may be rounded up in the stored picture only.
+        ivec2 high = low + ivec2(p0,height)/(uv?2:1) - 1;
+        value = predict(refA,cmd.y,kernel,pos,low,high,uv,lane);
+        if (refB!=3) {
 #if TILE==16
-        barrier();
+            barrier();
 #endif
-        ivec4 other = predict(refB,cmd.z,kernel,pos,low,high,uv,lane);
-        value = (value + other + 1)>>1;
+            ivec4 other = predict(refB,cmd.z,kernel,pos,low,high,uv,lane);
+            value = (value + other + 1)>>1;
+        }
     }
+#endif
 
     if (lane>=W*W) return;
     ivec2 delta=2*ivec2(lane%W,lane/W);

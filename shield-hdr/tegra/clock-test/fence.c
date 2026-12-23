@@ -10,7 +10,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef STREAM_TEST
+#define FN(name) JNICALL Java_app_hdrtube_tegra_streamtest_Network_##name
+static int latch_us = -1;
+static AImage *previous;
+
+JNIEXPORT void FN(paced)(JNIEnv *env, jclass type, jint lead_us) {
+    (void)env;
+    (void)type;
+    latch_us = lead_us;
+}
+#else
 #define FN(name) JNICALL Java_app_hdrtube_tegra_pqtest_Check_##name
+#endif
 enum { LIMIT = 12000, STRIDE = 4 };
 enum { BAD_ACQUIRE = -1, TIMEOUT = -2, BAD_FENCE = -3, BAD_BUFFER = -4,
        BAD_LAYOUT = -5, BAD_TIMESTAMP = -6, OVERFLOW = -7 };
@@ -88,7 +100,23 @@ static void on_image(void *context, AImageReader *reader) {
             desc.format != AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM)
             error = BAD_LAYOUT;
     }
-    AImage_delete(image);
+#ifdef STREAM_TEST
+    if (!error && latch_us >= 0) {
+        // Emulate a consumer retaining one picture until the next latch.
+        // Keep timestamps for acquisition and readiness before this wait.
+        int64_t latch = stamp - 1000LL * latch_us;
+        int64_t delay = latch - monotonic_ns();
+        if (delay > 0 && delay < 120000000LL) {
+            struct timespec due = {.tv_sec = latch / 1000000000LL, .tv_nsec = latch % 1000000000LL};
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &due, NULL) == EINTR) {}
+        }
+        if (previous) AImage_delete(previous);
+        previous = image;
+    } else
+#endif
+    {
+        AImage_delete(image);
+    }
     if (i >= LIMIT) error = OVERFLOW;
     if (!error) {
         jlong *row = times + STRIDE * i;
@@ -135,4 +163,7 @@ JNIEXPORT void FN(dispose)(JNIEnv *env, jclass type) {
     (void)type;
     if (consumer) AImageReader_delete(consumer);
     consumer = NULL;
+#ifdef STREAM_TEST
+    previous = NULL; // Deleting the reader also releases retained images.
+#endif
 }

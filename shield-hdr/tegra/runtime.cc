@@ -6,6 +6,7 @@
 #include "translation.h"
 #include "wide.h"
 #include "strips.h"
+#include "narrow.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -48,11 +49,16 @@ constexpr int slots = 3;
 constexpr int motionWords = 4096*4;
 constexpr int alignmentWords = 256/4;
 constexpr int stamps = 7;
-// Reserve 16 small records per type per superblock plus enough space
+// Reserve 40 small records per type per superblock plus enough space
 // for all 24 16x16 records. Unusual partitions can spill into the existing
 // shared command area. These are cumulative word offsets by type.
 // A 64x64 superblock holds at most six full 32x32 jobs across Y, U and V.
-constexpr int directWords[] = {0,64,128,224,248};
+constexpr int directWords[] = {0,160,320,416,440};
+// Keep the original ring size. 64x64 Y plus two 32x32 chroma planes
+// have at most 384 independent 4x4 jobs (1536 words) in total, including
+// both direct and batched commands. 248 more words allow gaps between
+// direct spans on ordinary frames.
+constexpr int commandWords = 1536+248;
 constexpr int tableWords = TR_DC_BASE + TR_DC_WORDS;
 constexpr VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
 constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -138,7 +144,7 @@ struct Programs {
     VkDescriptorSetLayout bindings{},motionBindings{};
     VkPipelineLayout pipelineLayout{};
     VkSampler nearest{},linear{};
-    VkPipeline programs[8]{};
+    VkPipeline programs[11]{};
 #ifdef TEGRA_PLAYER
     static_assert(std::size(compiledShaders) == sizeof(programs) / sizeof(*programs),
                   "shader table and runtime pipeline counts must match");
@@ -153,6 +159,7 @@ Programs idle;
 
 class Translator : private Programs {
     WaveFilters waves;
+    NarrowFilters narrow;
     bool compiled=false;
     VkCommandPool pool{};
     VkDescriptorPool descriptors{};
@@ -442,6 +449,9 @@ class Translator : private Programs {
         for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i],cache.handle);
         pipeline(6,"large.spv",cache.handle);
         pipeline(7,"strips.spv",cache.handle);
+        pipeline(8,"narrow.spv",cache.handle);
+        pipeline(9,"direct4.spv",cache.handle);
+        pipeline(10,"direct8.spv",cache.handle);
         if (saved) {
             size_t bytes=0;
             saved->clear();
@@ -643,35 +653,60 @@ class Translator : private Programs {
     }
     int offset(int id) const { return tableWords+(id*cols/tiles)*rows*3072; }
     int directOffset(int k,int i=0) const {
-        return offset(tiles) + cols*rows*directWords[k] +
+        return jobOffset(cols) + cols*rows*directWords[k] +
             (i ? (i*cols/tiles)*rows*(directWords[k+1]-directWords[k]) : 0);
     }
-    int maskOffset() const { return directOffset(4); }
+    int maskOffset() const { return offset(tiles); }
     int jobOffset(int column) const { return maskOffset()+(cols+column)*rows*48; }
     int encode(Frame& f, const void *filter, int level, int sharpness) {
-        int batches=3;
+        int batches=3, spill=0;
         dirty.clear();
         range(f.input,0,tableWords);
         for (int i=0;i<tiles;++i) {
             auto& c=commands[i];
             if (c.failed) return -1;
             batches=std::max(batches,c.used);
+            for (int k=0;k<c.used;++k) spill+=4*int(c.batch[k].size());
             range(f.input,offset(i),c.tile.pos);
         }
-        int begin=jobOffset(cols), cursor=begin;
+        const int limit=jobOffset(cols)+cols*rows*commandWords;
+        int begin=directOffset(4);
+        // A nearly all-intra frame can need the full spill area. Drop
+        // gaps only in that rare case, moving ranges in forward order
+        // so no move can overwrite a later source. No extra allocation.
+        const bool compact=spill>limit-begin;
+        int packed[4][64];
+        if (compact) {
+            begin=jobOffset(cols);
+            for (int k=0;k<4;++k) for (int i=0;i<tiles;++i) {
+                auto& t=commands[i].tile;
+                const int src=directOffset(k,i);
+                const int len=int(t.next[k]-t.input)-src;
+                if (begin>src || len<0 || len>limit-begin) return -1;
+                if (len && begin!=src) memmove(t.input+begin,t.input+src,len*4);
+                packed[k][i]=begin;
+                begin+=len;
+                t.next[k]=t.input+begin;
+            }
+            if (spill>limit-begin) return -1;
+        }
+        int cursor=begin;
         int bound=-1;
         int sizes[3]{};
         for (int k=0;k<batches;++k) {
             if (k<3) for (int i=0;i<tiles;++i) {
                 const auto& t=commands[i].tile;
-                int first=directOffset(k,i);
+                int first=compact?packed[k][i]:directOffset(k,i);
                 int count=int(t.next[k]-t.input-first)/4;
                 if (!count) continue;
                 sizes[k]+=count;
                 range(f.input,first,first+count*4);
-                if (bound!=k) {
-                    vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[k]);
-                    bound=k;
+                // Small direct spans contain only single-reference interior
+                // records. Their spills keep the general motion format.
+                const int pipeline=k<2 ? k+9 : k;
+                if (bound!=pipeline) {
+                    vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[pipeline]);
+                    bound=pipeline;
                 }
                 motion(f,k,first,count);
             }
@@ -701,7 +736,7 @@ class Translator : private Programs {
                 // order, before dependent intra blocks read their results.
                 for (int i=0;i<tiles;++i) {
                     const auto& t=commands[i].tile;
-                    const int first=directOffset(3,i);
+                    const int first=compact?packed[3][i]:directOffset(3,i);
                     const int count=int(t.next[3]-t.input-first)/4;
                     if (!count) continue;
                     if (bound!=6) {
@@ -720,15 +755,25 @@ class Translator : private Programs {
             range(f.input,mask,jobOffset(0));
             vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[4]);
             bool needBarrier=true;
+            int largeJobs=0;
             for (int i=0;i<tiles;++i) {
                 auto& c=commands[i];
                 c.jobs=c.wide.finish(f.input.words+mask,w,h,f.input.words+c.jobOffset,
                                      c.firstCol,c.endCol,c.jobs);
                 if (c.jobs<0) return -1;
                 if (!c.jobs) continue;
+                largeJobs+=c.jobs;
                 if (needBarrier) { barrier(f.cmd); needBarrier=false; }
                 range(f.input,c.jobOffset,c.jobOffset+2*c.jobs);
                 dispatch(f.cmd,{w,h,c.jobOffset,c.jobs,sharpness,0,0,1},(c.jobs+7)/8);
+            }
+            if(NarrowFilters::wordsPerSb*cols*rows>capacity-cursor) return -1;
+            int small=largeJobs>cols*rows*8?0:narrow.run(f.input.words+mask,w,h,f.input.words+cursor);
+            if(small){
+                if(needBarrier)barrier(f.cmd);
+                vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[8]);
+                dispatch(f.cmd,{w,h,cursor,small,sharpness,mask},(small+7)/8);
+                cursor+=small;
             }
             stamp(f,3);
             if(WaveFilters::wordsPerSb*cols*rows>capacity-cursor) return -1;
@@ -760,7 +805,7 @@ class Translator : private Programs {
 public:
     Translator(int width,int height,bool read,bool raw) :
         w((width+7)&~7),h(height),visibleWidth(width),cols((w+63)/64),rows((h+63)/64),
-        capacity(tableWords+cols*rows*(3072+1536+2*48+WaveFilters::wordsPerSb+directWords[4])),verify(read),decodeOnly(raw),
+        capacity(tableWords+cols*rows*(3072+commandWords+2*48+WaveFilters::wordsPerSb+NarrowFilters::wordsPerSb)),verify(read),decodeOnly(raw),
         depth(w*h*3/32) {
         require((width==3840 && h==2160) || (width==2560 && h==1440) ||
                 (width==1920 && h==1080) || (width==1280 && h==720) ||

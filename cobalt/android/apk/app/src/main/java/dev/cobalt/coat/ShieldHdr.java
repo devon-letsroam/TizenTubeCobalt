@@ -33,7 +33,7 @@ public final class ShieldHdr {
     private boolean preferHdr;
     private volatile String qualityMenu;
     private boolean active;
-    private int epoch;
+    private volatile int epoch;
     private String video = "";
     private String session = "";
     private String label = "";
@@ -45,19 +45,22 @@ public final class ShieldHdr {
     private long fastUntil;
     private long transportUntil;
     private long probeAt;
+    private long waitingForSurface = -1;
     private void tickSoon(long delay) {
         ui.removeCallbacks(tick);
         if (active) ui.postDelayed(tick, delay);
     }
     private long lastRecovery;
     private String recoveryVideo = "";
+    private long lastSurfaceRetry;
+    private String surfaceRetryVideo = "";
     private final Runnable refreshBadge = this::quality;
     private final View.OnLayoutChangeListener layout = (v,l,t,r,b,ol,ot,or,ob) -> fit();
     private final View.OnAttachStateChangeListener attachment = new View.OnAttachStateChangeListener() {
         @Override public void onViewAttachedToWindow(View v) {}
         @Override public void onViewDetachedFromWindow(View v) {
             // Cobalt may replace its video surface while the activity is still active.
-            ui.post(() -> { if (source == v) clear(); });
+            ui.post(() -> { if (source == v) recoverSurface(); });
         }
     };
     private boolean opened;
@@ -72,7 +75,7 @@ public final class ShieldHdr {
                 String state = STATE + "(" + preferHdr + "," + hasHdrPicture()
                         + "," + (qualityMenu != null) + ")";
                 page.evaluateJavaScript(state, value -> {
-                    if (!active || value == null) return;
+                    if (!active || value == null || page != host.getActiveWebContents()) return;
                     if ("\"install\"".equals(value)) {
                         String script = qualityMenu;
                         if (script != null && page == host.getActiveWebContents()) {
@@ -179,6 +182,7 @@ public final class ShieldHdr {
         return false;
     }
 
+    private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[01]:[0-9]{1,5}\"");
     private static final String STATE =
         "((prefer,hdr,install)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
         "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
@@ -193,7 +197,7 @@ public final class ShieldHdr {
 
     private void update(String value) {
         if (!preferHdr) return;
-        if (value == null || !value.matches("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[01]:[0-9]{1,5}\"")) {
+        if (value == null || !STATE_REPLY.matcher(value).matches()) {
             if (!video.isEmpty()) { clear(); video = ""; }
             return;
         }
@@ -202,7 +206,10 @@ public final class ShieldHdr {
         if (!video.equals(parts[0])) {
             clear();
             video = "";
-            if (host.getWindowManager().getDefaultDisplay().getHdrCapabilities().getSupportedHdrTypes().length == 0) return;
+            if (android.os.Build.VERSION.SDK_INT < 30) return;
+            android.view.Display.HdrCapabilities caps =
+                    host.getWindowManager().getDefaultDisplay().getHdrCapabilities();
+            if (caps == null || caps.getSupportedHdrTypes().length == 0) return;
             video = parts[0];
             session = Long.toHexString(System.nanoTime());
             probeAt = SystemClock.uptimeMillis();
@@ -211,10 +218,19 @@ public final class ShieldHdr {
         // Only a new decoder waits for the remote to settle. An active one keeps
         // following the player's clock through menu navigation, pauses and seeks.
         if (!opened) {
-            if (!playing || pending == null || SystemClock.uptimeMillis() < openAfter) return;
+            long now = SystemClock.uptimeMillis();
+            if (!playing || pending == null || now < openAfter) {
+                waitingForSurface = -1;
+                return;
+            }
+            if (waitingForSurface < 0) waitingForSurface = now;
+            if (now - waitingForSurface >= 5000) { recoverSurface(); return; }
             if (layer == null) {
-                if (pending.getBoolean("prime")) request("prime", clock(parts));
                 createLayer(pending.getInt("width"), pending.getInt("height"));
+                // A missing Cobalt view can span multiple polls. Prime at
+                // most one live segment once the replacement actually exists.
+                if (layer != null && pending != null && pending.getBoolean("prime"))
+                    request("prime", clock(parts));
                 return;
             }
             SurfaceHolder holder = layer.getHolder();
@@ -246,6 +262,9 @@ public final class ShieldHdr {
         final int seq = epoch;
         data.putString("session", session);
         WORKER.execute(() -> {
+            // A fast video change can queue work behind an earlier probe.
+            // Always close the original token, but never start stale playback.
+            if (seq != epoch && !method.equals("close")) return;
             Bundle reply = null;
             try {
                 if (connection == null && method.equals("hdr"))
@@ -285,8 +304,8 @@ public final class ShieldHdr {
                 } else if (method.equals("sync")) {
                     String next = result.getString("label", "");
                     if (!next.equals(label)) {
-                        if (!next.isEmpty() && !showing && !swap(true)) { clear(); return; }
-                        if (next.isEmpty() && showing) { clear(); return; }
+                        if (!next.isEmpty() && !showing && !swap(true)) { recoverSurface(); return; }
+                        if (next.isEmpty() && showing) { recoverSurface(); return; }
                         if (!showing || label.isEmpty())
                             Log.i("ShieldHDR", "HDR layer visible " + (SystemClock.uptimeMillis() - probeAt) + "ms after detection");
                         label = next;
@@ -314,6 +333,22 @@ public final class ShieldHdr {
         }
     }
 
+    // When Cobalt replaces its SurfaceView the video ID can stay the same.
+    // Discard the dead layer and re-read the current page before opening a
+    // new surface. Intentional SDR fallback still waits for a new selection.
+    private void recoverSurface() {
+        clear();
+        if (!active || !preferHdr || video.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        if (video.equals(surfaceRetryVideo) && now - lastSurfaceRetry < 15000) return;
+        surfaceRetryVideo = video;
+        lastSurfaceRetry = now;
+        video = "";
+        fastUntil = now + 3500;
+        tickSoon(125);
+        Log.i("ShieldHDR", "Checking the replacement video surface");
+    }
+
     private void createLayer(int width, int height) {
         FrameLayout root = host.findViewById(android.R.id.content);
         if (android.os.Build.VERSION.SDK_INT < 30 || root == null || height <= 0) {
@@ -324,7 +359,7 @@ public final class ShieldHdr {
             View child = root.getChildAt(i);
             if (child instanceof SurfaceView) { source = (SurfaceView)child; break; }
         }
-        if (source == null) { clear(); return; }
+        if (source == null) return;
         final SurfaceView output = new SurfaceView(host);
         layer = output;
         source.addOnLayoutChangeListener(layout);
@@ -346,12 +381,12 @@ public final class ShieldHdr {
         holder.addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 if (layer != output) return;
-                if (!swap(false)) ui.post(() -> { if (layer == output) clear(); });
+                if (!swap(false)) ui.post(() -> { if (layer == output) recoverSurface(); });
                 else tickSoon(0);
             }
             @Override public void surfaceChanged(SurfaceHolder h,int fmt,int w,int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder h) {
-                if (layer == output) ui.post(() -> { if (layer == output) clear(); });
+                if (layer == output) ui.post(() -> { if (layer == output) recoverSurface(); });
             }
         });
         root.addView(output, new FrameLayout.LayoutParams(-1,-1));
@@ -396,6 +431,7 @@ public final class ShieldHdr {
         if (!session.isEmpty()) request("close", new Bundle());
         session = "";
         pending = null;
+        waitingForSurface = -1;
         opened = false;
         ui.removeCallbacks(refreshBadge);
         if (showing) swap(false);
