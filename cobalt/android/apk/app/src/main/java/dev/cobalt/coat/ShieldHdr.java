@@ -37,6 +37,7 @@ public final class ShieldHdr {
     private String video = "";
     private String session = "";
     private String label = "";
+    private String loginVideo = "";
     private SurfaceView layer;
     private SurfaceView source;
     private Bundle pending;
@@ -73,7 +74,7 @@ public final class ShieldHdr {
             final int seq = epoch;
             if (page != null) {
                 String state = STATE + "(" + preferHdr + "," + hasHdrPicture()
-                        + "," + (qualityMenu != null) + ")";
+                        + "," + (qualityMenu != null) + ",'" + loginVideo + "')";
                 page.evaluateJavaScript(state, value -> {
                     if (!active || value == null || page != host.getActiveWebContents()) return;
                     if ("\"install\"".equals(value)) {
@@ -184,10 +185,11 @@ public final class ShieldHdr {
 
     private static final java.util.regex.Pattern STATE_REPLY = java.util.regex.Pattern.compile("\"[a-zA-Z0-9_-]{11}:[0-9]{1,12}:[012]:[0-9]{1,5}\"");
     private static final String STATE =
-        "((prefer,hdr,install)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
+        "((prefer,hdr,install,loginVideo)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
         "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
         "const valid=id&&v&&!v.ended&&!p?.classList.contains('ad-showing');"+
-        "let action='';try{action=window.__shieldRange?.sync(prefer,valid&&v.readyState>=2?hdr:null)||''}catch(_){}"+
+        "const blocked=!!(prefer&&valid&&!hdr&&loginVideo===id);"+
+        "let action='';try{action=window.__shieldRange?.sync(prefer,valid&&v.readyState>=2?hdr:null,blocked)||''}catch(_){}"+
         "if(action==='HDR'||action==='SDR')return action;"+
         "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
         "window.__shieldRangeTried=true;return 'install'}"+
@@ -301,6 +303,12 @@ public final class ShieldHdr {
                         video = "";
                         Log.i("ShieldHDR", "Recovering the live video layer");
                     }
+                    return;
+                }
+                // Only the ID from the validated current page enters STATE.
+                if (method.equals("hdr") && result.getBoolean("loginRequired")) {
+                    loginVideo = id;
+                    tickSoon(0);
                     return;
                 }
                 if (method.equals("hdr") && result.getBoolean("hdr")) {
@@ -436,6 +444,7 @@ public final class ShieldHdr {
         epoch++;
         if (!session.isEmpty()) request("close", new Bundle());
         session = "";
+        loginVideo = "";
         pending = null;
         waitingForSurface = -1;
         opened = false;

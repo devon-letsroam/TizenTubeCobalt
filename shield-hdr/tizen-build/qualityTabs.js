@@ -5,6 +5,7 @@
   const path = ['openPopupAction', 'popup', 'overlaySectionRenderer', 'overlay',
     'overlayTwoPanelRenderer', 'actionPanel', 'overlayPanelRenderer', 'content',
     'overlayPanelItemListRenderer'];
+  let blocked = false;
   let preferred = 'HDR', playing = '', pending = '', owner, slot, wrapper, registry, retry = 0;
   // Rebuild cached popups from their original commands. This also prevents
   // TizenTube from splicing its own playback shortcuts into the same copy twice.
@@ -18,7 +19,8 @@
   };
   function choice(mode) {
     const active = playing === mode, checked = preferred === mode;
-    const detail = active ? 'Playing now' : mode === 'HDR' ? 'When available' : 'Standard dynamic range';
+    const detail = active ? 'Playing now' : mode === 'SDR' ? 'Standard dynamic range'
+      : blocked ? 'YouTube requires sign-in' : 'When available';
     return { compactLinkRenderer: {
       title: { simpleText: mode },
       subtitle: { simpleText: detail },
@@ -163,7 +165,7 @@
     }
   }
   window.__shieldRange = {
-    sync(preferHdr, playingHdr) {
+    sync(preferHdr, playingHdr, loginRequired) {
       // A second WebContents poll can already be queued with the previous
       // preference. Hold the choice until the host acknowledges it. Retry a
       // missed callback after a pause, never an acknowledged or same-mode tap.
@@ -177,6 +179,7 @@
       const result = pending;
       pending = '';
       preferred = requested || confirmed;
+      blocked = preferred === 'HDR' && !playingHdr && loginRequired === true;
       playing = playingHdr == null ? '' : playingHdr ? 'HDR' : 'SDR';
       try { attach(); } catch (_) { /* Unsupported app revisions keep their stock menu. */ }
       return result;

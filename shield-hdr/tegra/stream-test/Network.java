@@ -114,6 +114,7 @@ public final class Network extends Instrumentation {
             start = SystemClock.elapsedRealtime();
             Bundle video = provider.call("hdr", id, new Bundle());
             require(video != null, "Source unavailable");
+            require(!video.getBoolean("loginRequired"), "YouTube requires sign-in for the HDR source");
             int w = video.getInt("width"), h = video.getInt("height"), fps = video.getInt("fps");
             log("Track " + w + "x" + h + " " + fps + " fps at " + elapsed() + "ms");
             require(video.getBoolean("hdr") && w == 3840 && h == 2160 && fps >= 59 && fps <= 60,

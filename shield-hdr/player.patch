@@ -4515,10 +4515,10 @@ index 0000000..9c59bbf
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..9f76fcf
+index 0000000..0b2e612
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,232 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -4555,6 +4555,16 @@ index 0000000..9f76fcf
 +  data class Result(val video: VideoDetails, val live: LiveHdr?, val time: Long, val recording: LiveHdr? = null)
 +
 +  companion object {
++    // Only a fixed reason code crosses the process boundary. Do not
++    // pass error messages, links or account details into the TV page.
++    internal fun refusal(error: Throwable): Bundle? {
++      if (error !is PlaybackException || !error.loginRequired) return null
++      return Bundle().apply {
++        putBoolean("hdr", false)
++        putBoolean("loginRequired", true)
++      }
++    }
++
 +    private val videoId = Regex("[a-zA-Z0-9_-]{11}")
 +    @Volatile private var cached: Result? = null
 +
@@ -4635,7 +4645,7 @@ index 0000000..9f76fcf
 +      val prefs = Prefs(ctx)
 +      val result = runCatching { resolve(arg, prefs, embedded = true) }.onFailure {
 +        Log.i("ShieldHDR", "Source lookup failed: ${it.javaClass.simpleName}")
-+      }.getOrNull() ?: return null
++      }.getOrElse { return refusal(it) }
 +      val video = result.video
 +      val live = result.live
 +      val cap = prefs.maxHeight.takeIf { it > 0 } ?: 2160
@@ -5590,7 +5600,7 @@ index 0000000..d33d678
 +  }
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/YouTube.kt b/app/src/main/java/app/hdrtube/yt/YouTube.kt
-index 011d51d..53e3e3c 100644
+index 011d51d..1445f38 100644
 --- a/app/src/main/java/app/hdrtube/yt/YouTube.kt
 +++ b/app/src/main/java/app/hdrtube/yt/YouTube.kt
 @@ -60,6 +60,8 @@ data class AdaptiveFormat(
@@ -5602,17 +5612,30 @@ index 011d51d..53e3e3c 100644
  ) {
    val isVideo get() = mimeType.startsWith("video/")
    val isAudio get() = mimeType.startsWith("audio/")
-@@ -228,6 +230,9 @@ object YouTube {
+@@ -87,7 +89,8 @@ data class VideoDetails(
+   val audio get() = formats.filter { it.isAudio && it.hasSegmentIndex }
+ }
+
+-class PlaybackException(message: String, cause: Throwable? = null) : Exception(message, cause)
++class PlaybackException(message: String, cause: Throwable? = null,
++                        val loginRequired: Boolean = false) : Exception(message, cause)
+
+ /** Thin layer over NewPipeExtractor. All calls block; run them off the main thread. */
+ object YouTube {
+@@ -228,7 +231,11 @@ object YouTube {
      val playability = response.getObject("playabilityStatus")
      val status = playability.getString("status", "OK")
      if (!status.equals("OK", ignoreCase = true)) {
+-      throw PlaybackException(playability.getString("reason") ?: "Video unavailable ($status)")
 +      // Keep URLs, identifiers and account-specific error text out of logs.
 +      val state = status.takeIf { it.matches(Regex("[A-Z_]{1,40}")) } ?: "UNKNOWN"
 +      android.util.Log.i("ShieldHDR", "Video playability $state")
-       throw PlaybackException(playability.getString("reason") ?: "Video unavailable ($status)")
++      throw PlaybackException(playability.getString("reason") ?: "Video unavailable ($status)",
++        loginRequired = state == "LOGIN_REQUIRED")
      }
      val vd = response.getObject("videoDetails")
-@@ -305,6 +310,7 @@ object YouTube {
+     val streaming = response.getObject("streamingData")
+@@ -305,6 +312,7 @@ object YouTube {
          audioTrackName = audioTrack.getString("displayName"),
          isDrc = f.getBoolean("isDrc", false),
          transfer = trc,
@@ -5868,10 +5891,10 @@ index 0000000..0652f36
 +}
 diff --git a/app/src/test/java/app/hdrtube/LiveHdrTest.kt b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
 new file mode 100644
-index 0000000..95130e1
+index 0000000..ae6f604
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/LiveHdrTest.kt
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,635 @@
 +package app.hdrtube
 +
 +import android.net.Uri
@@ -5917,6 +5940,16 @@ index 0000000..95130e1
 +@RunWith(RobolectricTestRunner::class)
 +@Config(sdk = [34])
 +class LiveHdrTest {
++  @Test fun hdrSignInStatusContainsNoSourceOrAccountText() {
++    assertNull(app.hdrtube.yt.HdrProbe.refusal(java.io.IOException("network")))
++    assertNull(app.hdrtube.yt.HdrProbe.refusal(app.hdrtube.yt.PlaybackException("LOGIN_REQUIRED")))
++    val denied = app.hdrtube.yt.PlaybackException("Private account message", loginRequired = true)
++    val reply = requireNotNull(app.hdrtube.yt.HdrProbe.refusal(denied))
++    assertEquals(setOf("hdr", "loginRequired"), reply.keySet())
++    assertFalse(reply.getBoolean("hdr"))
++    assertTrue(reply.getBoolean("loginRequired"))
++  }
++
 +  private val master = """#EXTM3U
 +#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Other",URI="other.m3u8"
 +#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",NAME="Main",URI="main.m3u8"

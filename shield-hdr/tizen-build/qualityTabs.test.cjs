@@ -251,3 +251,16 @@ test('reselecting HDR after an SDR fallback sends exactly one retry',()=>{
   assert.equal(h.sync(true,false),'');
   assert.equal(h.sync(true,true),'');
 });
+
+test('sign-in status and actual playback refresh on the same cached quality menu',()=>{
+  const h=host(), cached=menu();
+  h.sync(true,false,true);h.send(cached);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'YouTube requires sign-in');
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  h.sync(true,false,false);h.send(cached);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'When available');
+  h.sync(true,true,true);h.send(cached);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  h.sync(false,false,true);h.send(cached);
+  assert.equal(h.rows[0].compactLinkRenderer.subtitle.simpleText,'When available');
+});
