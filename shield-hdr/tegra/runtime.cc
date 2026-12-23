@@ -43,7 +43,11 @@ void checked(VkResult status, const char *call) {
 #define VK(call) checked(call, #call)
 
 constexpr int slots = 3;
-constexpr int stamps = 6;
+// The motion UBO contains 4096 four-word records. Its dynamic offset
+// is 256-byte aligned. Every other input address stays in storage words.
+constexpr int motionWords = 4096*4;
+constexpr int alignmentWords = 256/4;
+constexpr int stamps = 7;
 // Reserve 16 small records per type per superblock plus enough space
 // for all 24 16x16 records. Unusual partitions can spill into the existing
 // shared command area. These are cumulative word offsets by type.
@@ -101,7 +105,8 @@ struct Picture {
     }
 };
 struct Frame {
-    VkDescriptorSet descriptors{};
+    VkDescriptorSet descriptors{},motion{};
+    int motionBase=-1;
     VkCommandBuffer cmd{};
     VkFence fence{};
     VkQueryPool query{};
@@ -130,10 +135,14 @@ struct Programs {
     VkPhysicalDeviceMemoryProperties mem{};
     VkQueue queue{}, presentQueue{};
     bool timedPresent=false;
-    VkDescriptorSetLayout bindings{};
+    VkDescriptorSetLayout bindings{},motionBindings{};
     VkPipelineLayout pipelineLayout{};
     VkSampler nearest{},linear{};
-    VkPipeline programs[7]{};
+    VkPipeline programs[8]{};
+#ifdef TEGRA_PLAYER
+    static_assert(std::size(compiledShaders) == sizeof(programs) / sizeof(*programs),
+                  "shader table and runtime pipeline counts must match");
+#endif
     double period{};
     uint64_t atom{};
 };
@@ -153,9 +162,10 @@ class Translator : private Programs {
     bool verify,decodeOnly;
     bool trace=getenv("TR_TRACE");
     std::array<Frame,slots> ring;
-    // Eight VP9 reference indices, at most eight Media3 output handles
-    // and one image under reconstruction. Only allocate pictures in use.
-    std::array<Picture,17> pictures;
+    // Eight VP9 reference indices, up to ten Media3 output handles and
+    // one image under reconstruction. The images are allocated on demand.
+    static constexpr size_t pictureLimit = 8+10+1;
+    std::array<Picture,pictureLimit> pictures;
     bool external = false;
     std::array<int,16> ready{};
     unsigned head=0,tail=0;
@@ -196,6 +206,9 @@ class Translator : private Programs {
     std::array<Commands,64> commands;
     std::vector<VkMappedMemoryRange> dirty;
     double sums[stamps+2]{};
+    int inputWords() const {
+        return (capacity+alignmentWords-1)&~(alignmentWords-1);
+    }
     Frame& current() { return ring[serial%slots]; }
     int memoryType(uint32_t bits, VkMemoryPropertyFlags flags) {
         for (unsigned i=0; i<mem.memoryTypeCount; ++i)
@@ -271,7 +284,7 @@ class Translator : private Programs {
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,compute,0,0,nullptr,0,nullptr,1,&b);
         p.initialized=true;
     }
-    void pipeline(int index,const char *name) {
+    void pipeline(int index,const char *name,VkPipelineCache cache=VK_NULL_HANDLE) {
 #ifdef TEGRA_PLAYER
         auto& binary=compiledShaders[index];
         VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -297,7 +310,7 @@ class Translator : private Programs {
         pi.stage.pName="main";
         pi.layout=pipelineLayout;
         VK(vkCreateShaderModule(dev,&si,nullptr,&pi.stage.module));
-        auto result=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&pi,nullptr,programs+index);
+        auto result=vkCreateComputePipelines(dev,cache,1,&pi,nullptr,programs+index);
         vkDestroyShaderModule(dev,pi.stage.module,nullptr);
         VK(result);
     }
@@ -329,7 +342,12 @@ class Translator : private Programs {
         vkGetPhysicalDeviceMemoryProperties(physical,&mem);
         period=props.limits.timestampPeriod*1e-6;
         atom=props.limits.nonCoherentAtomSize;
-        require(props.limits.maxStorageBufferRange>=uint32_t(capacity*4) &&
+        require(props.limits.maxUniformBufferRange>=motionWords*4 &&
+            props.limits.minUniformBufferOffsetAlignment<=alignmentWords*4 &&
+            props.limits.maxBoundDescriptorSets>=2 &&
+            props.limits.maxPerStageDescriptorUniformBuffers>=2 &&
+            props.limits.maxDescriptorSetUniformBuffersDynamic>=1 &&
+            props.limits.maxStorageBufferRange>=uint32_t(inputWords()*4) &&
             props.limits.maxComputeWorkGroupInvocations>=320 &&
             props.limits.maxComputeWorkGroupSize[0]>=320 &&
             props.limits.maxComputeSharedMemorySize>=24576 && atom<=2048,"Vulkan limits");
@@ -369,7 +387,7 @@ class Translator : private Programs {
         printf("%s, %dx%d, %d in flight, %s\n",props.deviceName,visibleWidth,h,slots,
                decodeOnly?"decode only":fragment?"decode + PQ fragment":"decode + BT.2020 RGB10");
     }
-    void initPipelines() {
+    void initPipelines(std::vector<uint8_t>* saved) {
         VkDescriptorSetLayoutBinding layoutBindings[8]{};
         for (unsigned i=0;i<7;++i)
             layoutBindings[i]={i,types[i],1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
@@ -381,15 +399,64 @@ class Translator : private Programs {
         VK(vkCreateDescriptorSetLayout(dev,&li,nullptr,&bindings));
         VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Params)};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount=1;
-        pl.pSetLayouts=&bindings;
+        VkDescriptorSetLayoutBinding motionBinding{
+            0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        li.bindingCount=1;
+        li.pBindings=&motionBinding;
+        VK(vkCreateDescriptorSetLayout(dev,&li,nullptr,&motionBindings));
+        VkDescriptorSetLayout layouts[]={bindings,motionBindings};
+        pl.setLayoutCount=2;
+        pl.pSetLayouts=layouts;
         pl.pushConstantRangeCount=1;
         pl.pPushConstantRanges=&pc;
         VK(vkCreatePipelineLayout(dev,&pl,nullptr,&pipelineLayout));
         const char *names[]={"inter4.spv","inter8.spv","inter16.spv",
                              "intra.spv","filter.spv","output.spv"};
-        for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i]);
-        pipeline(6,"large.spv");
+        // The driver owns the blob format. Accept only a compatible Vulkan
+        // header before handing a saved cache to it. A miss is always safe.
+        struct Cache {
+            VkDevice dev;
+            VkPipelineCache handle{};
+            ~Cache() { if (handle) vkDestroyPipelineCache(dev,handle,nullptr); }
+        } cache{dev};
+        size_t accepted=0;
+        if (saved) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(physical,&props);
+            VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            VkPipelineCacheHeaderVersionOne header{};
+            if (saved->size()>sizeof(header)) {
+                memcpy(&header,saved->data(),sizeof(header));
+                if (header.headerSize==sizeof(header) &&
+                    header.headerVersion==VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                    header.vendorID==props.vendorID && header.deviceID==props.deviceID &&
+                    !memcmp(header.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE)) {
+                    ci.initialDataSize=saved->size();
+                    ci.pInitialData=saved->data();
+                }
+            }
+            if (vkCreatePipelineCache(dev,&ci,nullptr,&cache.handle)==VK_SUCCESS)
+                accepted=ci.initialDataSize;
+            else cache.handle=VK_NULL_HANDLE;
+        }
+        for (int i=0;i<((external || fragment)?5:6);++i) pipeline(i,names[i],cache.handle);
+        pipeline(6,"large.spv",cache.handle);
+        pipeline(7,"strips.spv",cache.handle);
+        if (saved) {
+            size_t bytes=0;
+            saved->clear();
+            if (cache.handle && vkGetPipelineCacheData(dev,cache.handle,&bytes,nullptr)==VK_SUCCESS &&
+                bytes>sizeof(VkPipelineCacheHeaderVersionOne) && bytes<=4*1024*1024) {
+                saved->resize(bytes);
+                if (vkGetPipelineCacheData(dev,cache.handle,&bytes,saved->data())!=VK_SUCCESS)
+                    saved->clear();
+                else saved->resize(bytes);
+            }
+#ifdef TEGRA_PLAYER
+            __android_log_print(ANDROID_LOG_INFO,"ShieldHDR",
+                    "Tegra program cache accepted=%zu bytes saved=%zu",accepted,saved->size());
+#endif
+        }
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.addressModeU=si.addressModeV=si.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         VK(vkCreateSampler(dev,&si,nullptr,&nearest));
@@ -402,10 +469,11 @@ class Translator : private Programs {
         VK(vkCreateCommandPool(dev,&cp,nullptr,&pool));
         const uint32_t count=external?2*slots:slots;
         VkDescriptorPoolSize sizes[]={{types[0],count},{types[1],count*2},{types[2],count*4},
-                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,count}};
+                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,count},
+                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,slots}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dp.maxSets=count;
-        dp.poolSizeCount=4;
+        dp.maxSets=count+slots;
+        dp.poolSizeCount=5;
         dp.pPoolSizes=sizes;
         VK(vkCreateDescriptorPool(dev,&dp,nullptr,&descriptors));
     }
@@ -425,7 +493,8 @@ class Translator : private Programs {
         qi.queryType=VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount=stamps;
         if (!external) VK(vkCreateQueryPool(dev,&qi,nullptr,&f.query));
-        allocate(f.input,capacity*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        require(inputWords()>=motionWords,"motion input capacity");
+        allocate(f.input,inputWords()*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         VkDescriptorBufferInfo weights{f.input.handle,0,TR_DC_BASE*4};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet=f.descriptors;
@@ -433,6 +502,14 @@ class Translator : private Programs {
         write.descriptorCount=1;
         write.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         write.pBufferInfo=&weights;
+        vkUpdateDescriptorSets(dev,1,&write,0,nullptr);
+        di.pSetLayouts=&motionBindings;
+        VK(vkAllocateDescriptorSets(dev,&di,&f.motion));
+        VkDescriptorBufferInfo motionInfo{f.input.handle,0,motionWords*4};
+        write.dstSet=f.motion;
+        write.dstBinding=0;
+        write.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        write.pBufferInfo=&motionInfo;
         vkUpdateDescriptorSets(dev,1,&write,0,nullptr);
         int32_t *table=reinterpret_cast<int32_t *>(f.input.words);
         tr_filter_table(table);
@@ -453,13 +530,14 @@ class Translator : private Programs {
             std::fill_n(f.input.words+TR_DC_BASE+byte*4,4,byte*0x01010101u);
     }
     void bind(Frame& f) {
+        f.motionBase=-1;
         Picture& dst=pictures[f.destination];
         transition(f.cmd,dst);
         if (!external && !fragment) transition(f.cmd,rgb);
         VkDescriptorBufferInfo info{f.input.handle,0,VK_WHOLE_SIZE};
         VkDescriptorImageInfo image[7]{};
         image[1]={VK_NULL_HANDLE,dst.view,layout};
-        for(int i=0;i<3;++i) image[2+i]={nearest,pictures[f.refs[i]].view,layout};
+        for(int i=0;i<3;++i) image[2+i]={nearest,pictures[f.refs[i]].normalized,layout};
         image[5]={linear,dst.normalized,layout};
         image[6]={VK_NULL_HANDLE,rgb.view,layout};
         VkWriteDescriptorSet writes[7]{};
@@ -500,7 +578,7 @@ class Translator : private Programs {
         if (trace) {
             printf("coded %d%s parse %.2f submit %.2f reuse %.2f inter %.2f intra %.2f filter %.2f RGB %.2f read %.2f\n",
                 f.index,f.hidden?" hidden":"",costs[0],costs[1],costs[2],costs[3],
-                costs[4],costs[5],costs[6],costs[7]);
+                costs[4],costs[5]+costs[6],costs[7],costs[8]);
         }
         if (f.index>warmup) {
             samples++;
@@ -521,6 +599,33 @@ class Translator : private Programs {
     void dispatch(VkCommandBuffer cmd,const Params& p,int x,int y=1) {
         vkCmdPushConstants(cmd,pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);
         vkCmdDispatch(cmd,x,y,1);
+    }
+    // Offsets are in words except the dynamic offset Vulkan receives.
+    // Limit each dispatch to its 64 KiB uniform window. Residual addresses
+    // still index the complete storage buffer in set zero.
+    void motion(Frame& f,int k,int first,int count) {
+        require(first>=0 && !(first&3) && first<=capacity &&
+                count>=0 && count<=(capacity-first)/4,"motion input span");
+        // The last full window ends exactly at the allocated buffer end.
+        // A short spill batch near that end uses a nonzero record index.
+        const int last=inputWords()-motionWords;
+        while (count) {
+            // Consecutive intra waves generally share the same window.
+            // Rebind only if the current span cannot fit.
+            if (f.motionBase<0 || first<f.motionBase ||
+                first+4*count>f.motionBase+motionWords) {
+                f.motionBase=std::min(first&~(alignmentWords-1),last);
+                const uint32_t bytes=uint32_t(f.motionBase)*4;
+                vkCmdBindDescriptorSets(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,
+                                        1,1,&f.motion,1,&bytes);
+            }
+            const int start=first-f.motionBase;
+            const int n=std::min(count,(motionWords-start)/4);
+            require(start>=0 && n>0,"motion command window");
+            dispatch(f.cmd,{w,h,start,n,visibleWidth},k==0?(n+1)/2:n);
+            first+=n*4;
+            count-=n;
+        }
     }
     void transfer(Frame& f) {
         VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -568,11 +673,7 @@ class Translator : private Programs {
                     vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[k]);
                     bound=k;
                 }
-                // Two 4x4 jobs share a warp. Each chunk is indexed independently.
-                for (int base=0;base<count;base+=65535) {
-                    int n=std::min(count-base,65535);
-                    dispatch(f.cmd,{w,h,first+4*base,n,visibleWidth},k==0?(n+1)/2:n);
-                }
+                motion(f,k,first,count);
             }
             int start=cursor;
             for (int i=0;i<tiles;++i) {
@@ -580,7 +681,7 @@ class Translator : private Programs {
                 if (k>=c.used || c.batch[k].empty()) continue;
                 const Batch& b=c.batch[k];
                 int words=int(b.size())*4;
-                if (cursor+words>capacity) return -1;
+                if (words>capacity-cursor) return -1;
                 memcpy(f.input.words+cursor,b.data(),words*4);
                 cursor+=words;
             }
@@ -593,10 +694,7 @@ class Translator : private Programs {
                     bound=pipeline;
                 }
                 if (k>=3) barrier(f.cmd);
-                for (int base=0;base<count;base+=65535) {
-                    const int n=std::min(count-base,65535);
-                    dispatch(f.cmd,{w,h,start+4*base,n,visibleWidth},k==0?(n+1)/2:n);
-                }
+                motion(f,k,start,count);
             }
             if (k==2) {
                 // Flush the four mapped command spans in increasing address
@@ -611,7 +709,7 @@ class Translator : private Programs {
                         bound=6;
                     }
                     range(f.input,first,first+count*4);
-                    dispatch(f.cmd,{w,h,first,count},count);
+                    motion(f,3,first,count);
                 }
                 stamp(f,1);
             }
@@ -623,25 +721,31 @@ class Translator : private Programs {
             vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[4]);
             bool needBarrier=true;
             for (int i=0;i<tiles;++i) {
-                const auto& c=commands[i];
+                auto& c=commands[i];
+                c.jobs=c.wide.finish(f.input.words+mask,w,h,f.input.words+c.jobOffset,
+                                     c.firstCol,c.endCol,c.jobs);
+                if (c.jobs<0) return -1;
                 if (!c.jobs) continue;
                 if (needBarrier) { barrier(f.cmd); needBarrier=false; }
                 range(f.input,c.jobOffset,c.jobOffset+2*c.jobs);
                 dispatch(f.cmd,{w,h,c.jobOffset,c.jobs,sharpness,0,0,1},(c.jobs+7)/8);
             }
-            if(cursor+32*cols*rows>capacity) return -1;
+            stamp(f,3);
+            if(WaveFilters::wordsPerSb*cols*rows>capacity-cursor) return -1;
             int passes=waves.schedule(f.input.words+mask,cols,rows,f.input.words+cursor);
             if (passes<0) return -1;
             if (trace) printf("waves %d active %d\n",passes,waves.offsets[passes]);
+            if (passes) vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[7]);
             for(int d=0;d<passes;++d) {
                 const int start=waves.offsets[d], jobs=waves.offsets[d+1]-start;
                 if (!jobs) continue;
                 barrier(f.cmd);
-                dispatch(f.cmd,{w,h,mask,jobs,sharpness,cursor+start,0},(jobs+15)/16);
+                // Eight strips of eight invocations per workgroup.
+                dispatch(f.cmd,{w,h,mask,jobs,sharpness,cursor+start,0},(jobs+7)/8);
             }
             cursor+=waves.offsets[passes];
-        }
-        stamp(f,3);
+        } else stamp(f,3);
+        stamp(f,4);
         range(f.input,begin,cursor);
         VK(vkFlushMappedMemoryRanges(dev,uint32_t(dirty.size()),dirty.data()));
         if (trace) {
@@ -656,28 +760,34 @@ class Translator : private Programs {
 public:
     Translator(int width,int height,bool read,bool raw) :
         w((width+7)&~7),h(height),visibleWidth(width),cols((w+63)/64),rows((h+63)/64),
-        capacity(tableWords+cols*rows*(3072+1536+128+directWords[4])),verify(read),decodeOnly(raw),
+        capacity(tableWords+cols*rows*(3072+1536+2*48+WaveFilters::wordsPerSb+directWords[4])),verify(read),decodeOnly(raw),
         depth(w*h*3/32) {
         require((width==3840 && h==2160) || (width==2560 && h==1440) ||
                 (width==1920 && h==1080) || (width==1280 && h==720) ||
                 (width==854 && h==480) || (width==640 && h==360) ||
                 (width==426 && h==240) || (width==256 && h==144), "unsupported dimensions");
     }
-    void prepare(bool attached) {
+    void prepare(bool attached, bool warming=false, std::vector<uint8_t>* cache=nullptr) {
         external=attached;
         static std::once_flag once;
         std::call_once(once,tr_init_dsp);
 #ifdef TEGRA_PLAYER
         std::unique_lock<std::mutex> lock(idleLock);
         if (external && idle.dev) {
+            if (warming) return;
             std::swap(idle,static_cast<Programs&>(*this));
             compiled=true;
             return;
         }
 #endif
         initDevice();
-        initPipelines();
+        initPipelines(cache);
         compiled=true;
+#ifdef TEGRA_PLAYER
+        // Publish under idleLock. A decoder waiting for warm-up must not
+        // start a second compilation before this temporary object dies.
+        if (warming) std::swap(idle,static_cast<Programs&>(*this));
+#endif
     }
     void init(bool attached) {
         prepare(attached);
@@ -711,7 +821,7 @@ public:
         int dst=0;
         if (f.existing) dst=dpb[show];
         else {
-            bool busy[17]{};
+            bool busy[pictureLimit]{};
             for (int index:dpb) if (index>=0) busy[index]=true;
             while (dst<int(pictures.size()) && (busy[dst] ||
                 pictures[dst].held.load(std::memory_order_acquire))) ++dst;
@@ -777,6 +887,7 @@ public:
             stamp(f,1);
             stamp(f,2);
             stamp(f,3);
+            stamp(f,4);
         } else if (encode(f,filter,level,sharpness)<0) return -1;
 #ifdef TEGRA_BENCH
         if (fragment && !f.hidden) drawOffscreen(f);
@@ -787,9 +898,9 @@ public:
             vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,programs[5]);
             dispatch(f.cmd,{w,h,0,0,visibleWidth},(visibleWidth+31)/32,(h+3)/4);
         }
-        stamp(f,4);
-        if (verify && !f.hidden) transfer(f);
         stamp(f,5);
+        if (verify && !f.hidden) transfer(f);
+        stamp(f,6);
         VK(vkEndCommandBuffer(f.cmd));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount=1;
@@ -985,11 +1096,13 @@ public:
 #endif
         if (samples) {
             for (auto& d:sums) d/=samples;
+            // Keep TR_TRACE and the total filter time compatible with budget.py.
+            printf("Loop filter per coded frame (ms): wide %.3f strips %.3f\n",sums[5],sums[6]);
             printf("%d coded / %d visible. Per coded frame after %d warmup (ms): "
                    "CPU parse+pack %.3f submit %.3f reuse wait %.3f, GPU inter %.3f "
                    "intra %.3f filter %.3f RGB %.3f readback %.3f\n",
                    serial,visible,warmup,sums[0],sums[1],sums[2],sums[3],sums[4],
-                   sums[5],sums[6],sums[7]);
+                   sums[5]+sums[6],sums[7],sums[8]);
         }
         vkDestroyCommandPool(dev,pool,nullptr);
         vkDestroyDescriptorPool(dev,descriptors,nullptr);
@@ -1012,6 +1125,7 @@ public:
 #endif
         for (auto pipeline:programs) vkDestroyPipeline(dev,pipeline,nullptr);
         vkDestroyPipelineLayout(dev,pipelineLayout,nullptr);
+        vkDestroyDescriptorSetLayout(dev,motionBindings,nullptr);
         vkDestroyDescriptorSetLayout(dev,bindings,nullptr);
         vkDestroySampler(dev,linear,nullptr);
         vkDestroySampler(dev,nearest,nullptr);
@@ -1060,11 +1174,11 @@ int tr_show_existing(void *p,int ref) {
 }
 
 #ifdef TEGRA_PLAYER
-void gpu_prepare() {
+void gpu_prepare(std::vector<uint8_t>* cache) {
     // Compile once, before the manifest arrives. Device limits are checked
     // for the largest supported format. No frame buffers are allocated.
     auto pending=std::make_unique<Translator>(3840,2160,false,true);
-    pending->prepare(true);
+    pending->prepare(true,true,cache);
 }
 void *gpu_player(int w,int h) {
     auto start=Clock::now();

@@ -187,3 +187,67 @@ test('Quality shows output separately and preserves rich headers untouched',()=>
     assert.equal(h.rows.length,6);
   }
 });
+
+test('TizenTube can insert its own buttons after the picker without moving stock focus',()=>{
+  const h=host(),base=h.owner.resolveCommand, stock=playback(), original=panel(stock).items[1];
+  // TizenTube's own resolver mutates the item array in place before display.
+  h.owner.resolveCommand=function(cmd,...args){
+    if(cmd.openPopupAction?.uniqueId==='playback-settings'){
+      const items=panel(cmd).items;
+      items.splice(2,0,{mini:true});
+      items.splice(3,0,{share:true});
+      items.splice(3,0,{off:true});
+    }
+    return base.call(this,cmd,...args);
+  };
+  h.sync(true,true);h.send(stock);
+  assert.equal(h.rows[h.focus],original);
+  assert.equal(h.rows.length,7);assert.equal(panel(stock).items.length,3);
+  const cached=h.last.cmd;
+  h.sync(false,false);h.send(cached);
+  assert.equal(h.rows.length,7);assert.equal(h.rows[h.focus],original);
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
+});
+
+test('reopening a decorated Quality command updates preference and active output together',()=>{
+  const h=host();h.sync(true,true);h.send(menu());
+  const cached=h.last.cmd;
+  h.sync(false,false);h.send(cached);
+  assert.equal(h.rows.length,6);assert.equal(h.focus,3);
+  assert.equal(title(h.last.cmd).subtitle.simpleText,'Playing SDR');
+  assert.equal(h.rows[1].compactLinkRenderer.secondaryIcon.iconType,'RADIO_BUTTON_CHECKED');
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  assert.notEqual(h.rows[0].compactLinkRenderer.subtitle.simpleText,'Playing now');
+});
+
+test('replacing a resolver instance in the same YouTube table restores the picker',()=>{
+  const h=host(), fresh=host();h.sync(true,true);
+  h.window._yttv.service.instance=fresh.owner;
+  h.advance();h.sync(false,false);fresh.send(menu());
+  assert.equal(fresh.rows.length,6);
+  assert.equal(fresh.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing now');
+  fresh.key('Up');fresh.key('Up');fresh.key('Up');fresh.key('OK');
+  assert.equal(h.sync(false,false),'HDR');
+});
+
+test('slow Java callbacks cannot revert a selection; acknowledged changes stop retrying',()=>{
+  const h=host();h.sync(true,true);h.send(playback());
+  h.key('Up');h.key('OK');h.key('Down');h.key('OK');
+  assert.equal(h.sync(true,true),'SDR');
+  // A second poll can already be queued with the previous host preference.
+  assert.equal(h.sync(true,true),'');
+  h.send(playback());
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'SDR preferred · Playing HDR');
+  h.advance();assert.equal(h.sync(true,true),'SDR'); // callback missed on stop
+  assert.equal(h.sync(false,false),'');h.advance();assert.equal(h.sync(false,false),'');
+  h.send(playback());
+  assert.equal(h.rows[1].compactLinkRenderer.subtitle.simpleText,'Playing SDR');
+});
+
+test('reselecting HDR after an SDR fallback sends exactly one retry',()=>{
+  const h=host();h.sync(true,false);h.send(playback());
+  h.key('Up');h.key('OK');h.key('OK');
+  assert.equal(h.sync(true,false),'HDR');
+  assert.equal(h.sync(true,false),'');
+  assert.equal(h.sync(true,true),'');
+});

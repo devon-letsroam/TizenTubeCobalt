@@ -5,7 +5,11 @@
   const path = ['openPopupAction', 'popup', 'overlaySectionRenderer', 'overlay',
     'overlayTwoPanelRenderer', 'actionPanel', 'overlayPanelRenderer', 'content',
     'overlayPanelItemListRenderer'];
-  let preferred = 'HDR', playing = '', pending = '', owner, wrapper, registry, retry = 0;
+  let preferred = 'HDR', playing = '', pending = '', owner, slot, wrapper, registry, retry = 0;
+  // Rebuild cached popups from their original commands. This also prevents
+  // TizenTube from splicing its own playback shortcuts into the same copy twice.
+  const originals = new WeakMap();
+  let requested = '', retryChoiceAt = 0;
   const text = label => label?.simpleText || label?.content || label?.runs?.map(run => run.text).join('') || '';
   const selected = endpoint => {
     const a = endpoint?.signalAction;
@@ -61,8 +65,20 @@
       serviceEndpoint: rangePanel()
     }};
     const next = { ...node, items: [...items.slice(0, at), row, ...items.slice(at)] };
-    if (Number.isInteger(node.selectedIndex) && node.selectedIndex >= at && node.selectedIndex < items.length)
-      next.selectedIndex++;
+    const i = node.selectedIndex;
+    if (Number.isInteger(i) && i >= 0 && i < items.length) {
+      // The TizenTube resolver may still splice its shortcuts into this list.
+      // Resolve the focused row by identity when the native renderer reads it.
+      let current = items[i], fallback = i + (i >= at ? 1 : 0);
+      Object.defineProperty(next, 'selectedIndex', {
+        configurable: true, enumerable: true,
+        get() {
+          const index = this.items.indexOf(current);
+          return index >= 0 ? index : fallback;
+        },
+        set(value) { fallback = value; current = this.items[value]; }
+      });
+    }
     return next;
   }
   function decorate(command) {
@@ -113,7 +129,8 @@
   }
   function attach() {
     const table = window._yttv;
-    if (!table || (registry === table && wrapper && owner.resolveCommand === wrapper)) return;
+    if (!table || (registry === table && wrapper &&
+        table[slot]?.instance === owner && owner.resolveCommand === wrapper)) return;
     if (registry !== table) { owner = wrapper = null; retry = 0; registry = table; }
     if (performance.now() < retry) return;
     retry = performance.now() + 1000;
@@ -122,25 +139,44 @@
       const base = target?.resolveCommand;
       if (typeof base !== 'function') continue;
       const next = function(command) {
+        // Another plugin can wrap this function and trigger reattachment.
+        // Only the newest wrapper should rebuild or consume a command.
+        if (wrapper !== next) return base.apply(this, arguments);
         try {
           const mode = selected(command);
           if (mode) preferred = pending = mode;
-          else if (command?.openPopupAction) arguments[0] = decorate(command);
+          else if (command?.openPopupAction) {
+            const source = originals.get(command) || command;
+            const result = decorate(source);
+            if (result !== source) originals.set(result, source);
+            arguments[0] = result;
+          }
         } catch (_) { /* A changed menu schema leaves the original command intact. */ }
         return base.apply(this, arguments);
       };
       Object.assign(next, base);
       target.resolveCommand = next;
       owner = target;
+      slot = key;
       wrapper = next;
       break;
     }
   }
   window.__shieldRange = {
     sync(preferHdr, playingHdr) {
+      // A second WebContents poll can already be queued with the previous
+      // preference. Hold the choice until the host acknowledges it. Retry a
+      // missed callback after a pause, never an acknowledged or same-mode tap.
+      const confirmed = preferHdr ? 'HDR' : 'SDR';
+      if (pending) requested = pending;
+      if (requested === confirmed) requested = '';
+      if (requested && (pending || performance.now() >= retryChoiceAt)) {
+        pending = requested;
+        retryChoiceAt = performance.now() + 1000;
+      }
       const result = pending;
       pending = '';
-      preferred = result || (preferHdr ? 'HDR' : 'SDR');
+      preferred = requested || confirmed;
       playing = playingHdr == null ? '' : playingHdr ? 'HDR' : 'SDR';
       try { attach(); } catch (_) { /* Unsupported app revisions keep their stock menu. */ }
       return result;

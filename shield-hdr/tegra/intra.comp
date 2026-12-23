@@ -1,10 +1,13 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // VP9 10-bit intra prediction. Mode numbers and border rules follow FFmpeg
 // libavcodec/vp9.h, vp9recon.c and vp9dsp_template.c.
 
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Input { uint data[]; };
+layout(std140,set=1,binding=0) uniform Jobs { uvec4 records[4096]; };
 layout(binding = 1, r16ui) uniform uimage2D dstFrame;
 layout(push_constant) uniform Params {
     int width, height, first, count, p0, p1, p2, p3;
@@ -69,10 +72,10 @@ int predict(int mode, int x, int y, int n, int topLen) {
 void main() {
     int cmd = int(gl_WorkGroupID.x);
     if (cmd >= count) return;
-    int start = first + 4 * cmd;
-    ivec2 origin = ivec2(data[start], data[start + 1]);
-    int flags = int(data[start + 2]);
-    int delta = int(data[start + 3]);
+    uvec4 rec=records[first/4+cmd];
+    ivec2 origin=ivec2(rec.xy);
+    int flags=int(rec.z);
+    int delta=int(rec.w);
     int mode = flags & 15;
     int n = 4 << ((flags >> 4) & 3);
 
@@ -89,34 +92,39 @@ void main() {
     // True motion collapses to a single edge when the other is missing.
     if (mode == 9 && !(top && left)) mode = top ? 0 : 1;
 
-    int lane = int(gl_LocalInvocationIndex);
+    int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
 
-    if (lane <= topLen && mode != 1 && mode != 8) {
-        ivec2 p = origin + ivec2(min(lane-1, leftInPlane.x - 1), -1);
-        bool corner = lane==0;
-        int defval=corner && top ? 513:511;
-        bool valid=top && (!corner || (left && ((mode>=4 && mode<=6) || mode==9)));
-        edge[32+lane] = valid ? int(imageLoad(dstFrame, p).r) : defval;
-    }
-    if (lane < n && mode != 0 && mode != 3 && mode != 7) {
-        ivec2 p = origin + ivec2(-1, min(lane, leftInPlane.y - 1));
-        edge[31-lane] = left ? int(imageLoad(dstFrame, p).r) : 513;
+    // At most 32 pairs of samples contribute to DC. Reduce them in
+    // one warp while preserving the rounded integer average.
+    if (mode == 2) {
+        if (lane < 32) {
+            int sum=0;
+            if (lane<n) {
+                if(top) sum+=int(imageLoad(dstFrame,origin+ivec2(min(lane,leftInPlane.x-1),-1)).r);
+                if(left)sum+=int(imageLoad(dstFrame,origin+ivec2(-1,min(lane,leftInPlane.y-1))).r);
+            }
+            sum+=subgroupShuffleXor(sum,16);
+            sum+=subgroupShuffleXor(sum,8);
+            sum+=subgroupShuffleXor(sum,4);
+            sum+=subgroupShuffleXor(sum,2);
+            sum+=subgroupShuffleXor(sum,1);
+            int shift=2+((flags>>4)&3)+int(top&&left);
+            if(lane==0)dc=top||left?(sum+(1<<(shift-1)))>>shift:512;
+        }
+    } else {
+        if (lane <= topLen && mode != 1 && mode != 8) {
+            ivec2 p = origin + ivec2(min(lane-1, leftInPlane.x - 1), -1);
+            bool corner = lane==0;
+            int defval=corner && top ? 513:511;
+            bool valid=top && (!corner || (left && ((mode>=4 && mode<=6) || mode==9)));
+            edge[32+lane] = valid ? int(imageLoad(dstFrame, p).r) : defval;
+        }
+        if (lane < n && mode != 0 && mode != 3 && mode != 7) {
+            ivec2 p = origin + ivec2(-1, min(lane, leftInPlane.y - 1));
+            edge[31-lane] = left ? int(imageLoad(dstFrame, p).r) : 513;
+        }
     }
     barrier();
-
-    if (mode == 2) {
-        if (lane == 0) {
-            int sum = 0;
-            int samples = n * (int(top) + int(left));
-            for (int i = 0; i < n; ++i) {
-                if (top) sum += edge[33 + i];
-                if (left) sum += edge[31 - i];
-            }
-            dc = samples == 0 ? 512 : (sum + (samples >> 1)) / samples;
-        }
-        barrier();
-    }
-
     for (int i = lane; i < n * n; i += 64) {
         int x = i & (n - 1);
         int y = i >> (2 + ((flags >> 4) & 3));

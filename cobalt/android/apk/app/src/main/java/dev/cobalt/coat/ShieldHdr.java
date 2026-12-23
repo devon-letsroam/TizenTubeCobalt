@@ -43,6 +43,7 @@ public final class ShieldHdr {
     private long openAfter;
     private long recentInput;
     private long fastUntil;
+    private long transportUntil;
     private long probeAt;
     private void tickSoon(long delay) {
         ui.removeCallbacks(tick);
@@ -87,7 +88,8 @@ public final class ShieldHdr {
             }
             long now = SystemClock.uptimeMillis();
             boolean starting = !showing && (opened || (pending != null && now - probeAt < 5000));
-            ui.postDelayed(this, starting ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
+            boolean followingKey = showing && now < transportUntil;
+            ui.postDelayed(this, starting || followingKey ? 90 : showing ? 300 : now < fastUntil ? 140 : 750);
         }
     };
     public ShieldHdr(CobaltActivity host) {
@@ -140,6 +142,18 @@ public final class ShieldHdr {
     // Observe navigation without consuming or replaying any part of the key sequence.
     public boolean key(KeyEvent event) {
         switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_REWIND:
+                // Cobalt handles the key. Sample its clock promptly once the
+                // action has taken effect, then return to the idle interval.
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    transportUntil = SystemClock.uptimeMillis() + 650;
+                    tickSoon(35);
+                }
+                break;
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_DPAD_DOWN:
             case KeyEvent.KEYCODE_DPAD_LEFT:
@@ -154,6 +168,7 @@ public final class ShieldHdr {
                 openAfter = recentInput + (select ? 75 : 350);
                 if (select && event.getAction() == KeyEvent.ACTION_UP) {
                     fastUntil = recentInput + 3500;
+                    if (showing) transportUntil = recentInput + 650;
                     tickSoon(40);
                 }
                 ui.removeCallbacks(refreshBadge);
@@ -166,13 +181,13 @@ public final class ShieldHdr {
 
     private static final String STATE =
         "((prefer,hdr,install)=>{const v=document.querySelector('video'),p=document.querySelector('.html5-video-player');"+
-        "let action='';try{action=window.__shieldRange?.sync(prefer,v&&v.readyState>=2?hdr:null)||''}catch(_){}"+
+        "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
+        "const valid=id&&v&&!v.ended&&!p?.classList.contains('ad-showing');"+
+        "let action='';try{action=window.__shieldRange?.sync(prefer,valid&&v.readyState>=2?hdr:null)||''}catch(_){}"+
         "if(action==='HDR'||action==='SDR')return action;"+
         "if(install&&!window.__shieldRange&&!window.__shieldRangeTried){"+
         "window.__shieldRangeTried=true;return 'install'}"+
-        "if(!prefer)return '';"+
-        "const id=(location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/)||[])[1];"+
-        "if(!id||!v||v.ended||p?.classList.contains('ad-showing'))return '';"+
+        "if(!prefer||!valid)return '';"+
         "return [id,Math.max(0,Math.round(v.currentTime*1000)),+(!v.paused&&v.readyState>=2),"+
         "Math.round(v.playbackRate*1000)].join(':')})";
 

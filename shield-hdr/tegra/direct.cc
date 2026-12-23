@@ -237,16 +237,17 @@ VkResult DirectPQ::present(uint64_t deadlineNs) {
     // a bad timestamp far into the future and block the rest of the video.
     VkPresentTimeGOOGLE time{};
     VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
-    if (deadlineNs) {
+    // Android 11 keeps the producer's last explicit timestamp until the
+    // next nonzero timestamp. Do not reuse a pre-seek time on a late draw.
+    if (deadlineNs || presentId) {
         timespec ts{};
         if (clock_gettime(CLOCK_MONOTONIC,&ts)==0) {
             const uint64_t now=uint64_t(ts.tv_sec)*1000000000ull+ts.tv_nsec;
-            if (deadlineNs>now && deadlineNs-now<=100000000ull) {
-                time={++presentId,deadlineNs};
-                times.swapchainCount=1;
-                times.pTimes=&time;
-                pi.pNext=&times;
-            }
+            if (deadlineNs<=now || deadlineNs-now>100000000ull) deadlineNs=now;
+            time={++presentId,deadlineNs};
+            times.swapchainCount=1;
+            times.pTimes=&time;
+            pi.pNext=&times;
         }
     }
     pi.waitSemaphoreCount=pi.swapchainCount=1;
@@ -276,4 +277,5 @@ void DirectPQ::close() {
     surface={};
     device={};
     acquired=retained=needsAcquireWait=false;
+    presentId=0;
 }

@@ -77,6 +77,26 @@ JNIEXPORT void ENTRY(nPrepare)(JNIEnv*,jclass) {
     }
 }
 
+JNIEXPORT jbyteArray ENTRY(nPrepareCached)(JNIEnv* env,jclass,jbyteArray input) {
+    try {
+        std::vector<uint8_t> bytes;
+        const jsize size=input ? env->GetArrayLength(input) : 0;
+        if (size>0 && size<=4*1024*1024) {
+            bytes.resize(size);
+            env->GetByteArrayRegion(input,0,size,reinterpret_cast<jbyte*>(bytes.data()));
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        gpu_prepare(&bytes);
+        if (bytes.empty()) return nullptr;
+        auto output=env->NewByteArray(jsize(bytes.size()));
+        if (output) env->SetByteArrayRegion(output,0,jsize(bytes.size()),reinterpret_cast<const jbyte*>(bytes.data()));
+        return output;
+    } catch (const std::exception& e) {
+        LOG(WARN,"Tegra program cache unavailable %s",e.what());
+        return nullptr;
+    }
+}
+
 JNIEXPORT jlong ENTRY(nOpen)(JNIEnv*,jclass,jint w,jint h,jint threads) {
     try {
         auto decoder=std::make_unique<Decoder>();

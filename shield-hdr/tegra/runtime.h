@@ -8,9 +8,10 @@ const uint16_t *gpu_readback(void *opaque);
 
 #ifdef TEGRA_PLAYER
 #include <android/native_window.h>
+#include <vector>
 // Decoder thread only. Each successful take must be matched with release,
 // even when a seek or shutdown discards the picture before presentation.
-void gpu_prepare();
+void gpu_prepare(std::vector<uint8_t>* cache=nullptr);
 void *gpu_player(int width,int height);
 int gpu_take(void *opaque);
 void gpu_flush(void *opaque);

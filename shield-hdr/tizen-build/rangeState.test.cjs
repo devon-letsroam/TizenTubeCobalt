@@ -1,0 +1,38 @@
+const {readFileSync} = require('node:fs');
+const {runInNewContext} = require('node:vm');
+const {strict:assert} = require('node:assert');
+const {test} = require('node:test');
+const bridge=readFileSync(require('node:path').join(__dirname, 'bridge', 'ShieldHdr.java'),'utf8');
+const src=bridge.split('private static final String STATE =')[1].split('";')[0]+'"';
+const state=src.match(/"(?:\\.|[^"\\])*"/g).map(x=>JSON.parse(x)).join('');
+function run({prefer=true,hdr=true,id='abcdefghijk',ad=false,v={},relay='',install=true,installed=true}={}) {
+ const video=v===null?null:{readyState:4,ended:false,currentTime:128.441,playbackRate:1,paused:false,...v};
+ const player={classList:{contains:name=>name==='ad-showing'&&ad}};
+ const location={href:'https://example.com/watch?v='+id};
+ const document={querySelector:q=>q==='video'?video:player};
+ let output;
+ const window=installed?{__shieldRange:{sync(p,h){assert.equal(p,prefer);output=h;return relay;}}}:{};
+ const cmd=runInNewContext(state,{document,window,location})(prefer,hdr,install);
+ return {output,cmd};
+}
+for(const [name,scenario] of Object.entries({
+ active:{},paused:{v:{paused:true}},sdr:{hdr:false,prefer:false},
+ stalled:{v:{readyState:1}},ending:{v:{ended:true}},ad:{ad:true},
+ adSdr:{ad:true,prefer:false,hdr:false},noID:{id:''},missing:{v:null}
+}))test(name,()=>{
+ const r=run(scenario);
+ if(name==='active'||name==='paused'){
+  assert.equal(r.output,true);
+  assert.equal(r.cmd,'abcdefghijk:128441:'+(name==='active'?1:0)+':1000');
+ }else if(name==='sdr'){
+  assert.equal(r.output,false);assert.equal(r.cmd,'');
+ }else{
+  assert.equal(r.output,null);
+  assert.equal(r.cmd,name==='stalled'?'abcdefghijk:128441:0:1000':'');
+ }
+});
+test('control actions still work while playback changes',()=>{
+ assert.equal(run({ad:true,relay:'HDR'}).cmd,'HDR');
+ assert.equal(run({id:'',relay:'SDR'}).cmd,'SDR');
+ assert.equal(run({v:null,installed:false}).cmd,'install');
+});

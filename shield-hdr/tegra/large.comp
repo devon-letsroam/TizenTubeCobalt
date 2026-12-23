@@ -10,13 +10,14 @@
 #define PITCH (TILE+8)
 layout(local_size_x = LANES) in;
 layout(std430, binding=0) readonly buffer Input { uint data[]; };
-layout(std430,binding=0) readonly buffer Blocks { uvec4 block[]; };
+// One motion record is shared by every lane in its job.
+layout(std140,set=1,binding=0) uniform Blocks { uvec4 block[4096]; };
 // Every lane in a warp normally reads the same two weight vectors.
 layout(std140,binding=7) uniform FilterWeights { vec4 taps[128]; };
 layout(binding=1, r16ui) writeonly uniform uimage2D dstFrame;
-layout(binding=2) uniform usampler2D ref0;
-layout(binding=3) uniform usampler2D ref1;
-layout(binding=4) uniform usampler2D ref2;
+layout(binding=2) uniform sampler2D ref0;
+layout(binding=3) uniform sampler2D ref1;
+layout(binding=4) uniform sampler2D ref2;
 layout(push_constant) uniform Params {
     int width, height, first, count, p0, p1, p2, p3;
 };
@@ -25,19 +26,23 @@ layout(push_constant) uniform Params {
 #define SW (PITCH/2)
 shared vec4 tmp[W*SW];
 
-ivec4 gatherAt(int index, vec2 p) {
-    if (index == 0) return ivec4(textureGather(ref0,p));
-    if (index == 1) return ivec4(textureGather(ref1,p));
-    return ivec4(textureGather(ref2,p));
+vec4 gatherAt(int index, vec2 p) {
+    if (index == 0) return vec4(textureGather(ref0,p));
+    if (index == 1) return vec4(textureGather(ref1,p));
+    return vec4(textureGather(ref2,p));
 }
 
-vec4 filter8(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h, int k) {
+vec4 filter8(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h, int k, bool fromTexture) {
     vec4 w0=taps[k/4];
     vec4 w1=taps[k/4+1];
     vec4 sum=(a*w0.x+b*w0.y+c*w0.z+d*w0.w)+(e*w1.x+f*w1.y+g*w1.z+h*w1.w);
     // Final conversion to integer pixels truncates. Only the horizontal
     // intermediate needs an explicit floor before the vertical stage.
-    return clamp(sum+0.5, 0.0, 1023.0);
+    // Horizontal sampling uses the same UNORM view as PQ. Unorm-to-float
+    // conversion and the weighted sum can miss a half-integer by a few
+    // ULP. A quarter of one 1/128 filter step protects exact ties.
+    vec4 rounded=fromTexture ? sum*65535.0+0.501953125 : sum+0.5;
+    return clamp(rounded, 0.0, 1023.0);
 }
 vec4 across(vec4 a, vec4 e, int k) {
     uint lane=gl_SubgroupInvocationID;
@@ -46,12 +51,12 @@ vec4 across(vec4 a, vec4 e, int k) {
     vec4 c=subgroupShuffleXor(x<2u?e:a,2u);
     vec4 d=subgroupShuffle(x<3u?e:a,base|((lane+3u)&3u));
     return filter8(a,vec4(a.y,b.x,a.w,b.z),b,vec4(b.y,c.x,b.w,c.z),
-                   c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k);
+                   c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k,true);
 }
 vec4 down(int j, int k) {
     vec4 a=tmp[j],b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
     return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
-                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k);
+                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
 }
 
 ivec4 predict(int index, ivec2 start, int cx, int cy, int lane) {
@@ -62,7 +67,7 @@ ivec4 predict(int index, ivec2 start, int cx, int cy, int lane) {
     if (cx!=0) {
         vec4 e=gatherAt(index,vec2(p+ivec2(8,0))*scale).wzxy;
         a=across(a,e,cx*4);
-    }
+    } else a=a*65535.0+0.5;
     if (cy==0) return ivec4(a);
     tmp[lane]=floor(a);
     barrier();

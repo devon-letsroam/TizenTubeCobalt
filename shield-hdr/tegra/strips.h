@@ -11,7 +11,12 @@
 // consumes its own 8x8 cells plus at most one cell in the preceding
 // superblock. Propagate only real dependencies across shared cells.
 struct WaveFilters {
+    // A superblock has 8 Y, 4 U and 4 V strips per axis. Each
+    // strip can produce at most two commands, one word per command.
+    static constexpr int wordsPerSb=64;
     static constexpr int maxPasses=256;
+    // An extra job only pays off across a long dependency chain.
+    static constexpr int splitGap=8;
     struct UV { uint32_t u,v; };
     struct Bin {
         std::vector<uint32_t> y[2];
@@ -21,8 +26,10 @@ struct WaveFilters {
     std::array<int,maxPasses+1> offsets{};
     int passes=0;
 
-    template<int ss> void emit(int pass, unsigned pos, int i, bool horizontal) {
-        uint32_t code=pos | ((i>>ss)<<12) | (ss<<15) | (unsigned(horizontal)<<16);
+    // Bits 18..25 suppress cells on the other side of a split. The mask
+    // uses packed lane indices even for chroma, whose source bits alternate.
+    template<int ss> void emit(int pass, unsigned pos, int i, bool horizontal, unsigned skip=0) {
+        uint32_t code=pos | ((i>>ss)<<12) | (ss<<15) | (unsigned(horizontal)<<16) | (skip<<18);
         if (ss) bins[pass].uv[horizontal].push_back({code,code|(1u<<17)});
         else bins[pass].y[horizontal].push_back(code);
         passes=std::max(passes,pass+1);
@@ -57,7 +64,9 @@ struct WaveFilters {
                 auto bottom=zero;
                 unsigned hAll=0,hBottom=0,hLast=0;
                 unsigned outH=(m[8]|(m[8]>>8)|(m[8]>>16))&valid;
-                auto hRank=vand_u8(cells(outH),above[bx]);
+                auto firstRank=vand_u8(cells(outH),above[bx]);
+                auto bodyRank=zero;
+                unsigned separate=0,other=0;
                 for(int y=0;y<8;y+=step) {
                     unsigned v=m[y],h=m[y+8];
                     unsigned outV=(v|(v>>8)|(v>>16))&valid;
@@ -68,28 +77,71 @@ struct WaveFilters {
                     unsigned n=y+step<8?m[y+step+8]:0;
                     outH=(n|(n>>8)|(n>>16))&valid;
                     unsigned horizontal=hBottom|outH;
+                    // An outer edge in cell 1 reads back into cell 0.
+                    // It overlaps if either edge is wide (low byte),
+                    // or if cell 0 has its own inner edge.
+                    if (!y) separate=hBottom&~(outH&(h|n|inH));
+                    else other|=hBottom;
                     if(horizontal&last) hLast|=1u<<y;
                     unsigned vertical=outV|inV|(outV>>step);
                     if (!vertical) continue;
                     int rank=(outV&1u)?uint8_t(left>>(8*y)):0;
-                    emit<ss>(rank,pos,y,false);
                     auto touch=vdup_n_u8(rank+1);
-                    hRank=vmax_u8(hRank,vand_u8(touch,cells(horizontal&vertical)));
-                    if (vertical&last) next |= uint64_t(rank+1)<<(8*y);
+                    // Only the first cell can depend on the left
+                    // superblock. Find the earliest disjoint boundary.
+                    // If none exists, prefix is all ones.
+                    unsigned wide=v&valid;
+                    unsigned cut=valid & ~1u & ~(outV&(wide|((wide|inV)<<step)));
+                    unsigned prefix=(cut&-cut)-1u;
+                    int lastRank=rank;
+                    if (rank>=splitGap && ((outV|inV)&~prefix)) {
+                        int first=__builtin_ctz(cut);
+                        unsigned mask=(1u<<(first>>ss))-1;
+                        emit<ss>(rank,pos,y,false,255u^mask);
+                        emit<ss>(0,pos,y,false,mask);
+                        touch=vbsl_u8(cells(prefix),touch,vdup_n_u8(1));
+                        lastRank=0;
+                    } else {
+                        emit<ss>(rank,pos,y,false);
+                    }
+                    // The next outer edge can also use the first
+                    // cell, even if the horizontal strip can split.
+                    if (!y) {
+                        firstRank=vmax_u8(firstRank,vand_u8(touch,cells(hBottom&vertical)));
+                        bodyRank=vand_u8(touch,cells(outH&vertical));
+                    } else {
+                        bodyRank=vmax_u8(bodyRank,vand_u8(touch,cells(horizontal&vertical)));
+                    }
+                    if (vertical&last) next |= uint64_t(lastRank+1)<<(8*y);
                     if (y+step==8) {
                         bottom=vand_u8(touch,cells(vertical));
                         if (bx && (outV&1u)) above[bx-1]=vset_lane_u8(rank+1,above[bx-1],8-step);
                     }
                 }
-                const uint64_t ranks=bytes(hRank);
+                // Split off the first horizontal edge only when it has a
+                // disjoint footprint and can unblock the remaining rows.
+                auto gap=vcge_u8(vqsub_u8(firstRank,bodyRank),vdup_n_u8(splitGap));
+                auto cutMask=vand_u8(cells(separate&other),gap);
+                auto all=vmax_u8(firstRank,bodyRank);
+                auto hRank=vbsl_u8(cutMask,bodyRank,all);
+                uint64_t ranks=bytes(hRank),initial=bytes(firstRank),split=bytes(cutMask);
                 for(unsigned n=hAll;n;n&=n-1) {
                     int i=__builtin_ctz(n);
-                    emit<ss>(uint8_t(ranks>>(i*8)),pos,i,true);
+                    if (uint8_t(split>>(i*8))) {
+                        emit<ss>(uint8_t(initial>>(i*8)),pos,i,true,254u);
+                        emit<ss>(uint8_t(ranks>>(i*8)),pos,i,true,1u);
+                    } else {
+                        emit<ss>(uint8_t(ranks>>(i*8)),pos,i,true);
+                    }
                 }
                 auto times=vadd_u8(hRank,vdup_n_u8(1));
                 above[bx]=vbsl_u8(cells(hBottom),times,bottom);
                 auto right=vreinterpret_u8_u64(vdup_n_u64(next));
-                left=bytes(vbsl_u8(cells(hLast),vdup_lane_u8(times,8-step),right));
+                // A split prefix only touches row zero and the previous
+                // superblock row. Other rows depend on the body alone.
+                auto endTimes=vdup_lane_u8(times,8-step);
+                endTimes=vset_lane_u8(vget_lane_u8(all,8-step)+1,endTimes,0);
+                left=bytes(vbsl_u8(cells(hLast),endTimes,right));
             }
         }
     }

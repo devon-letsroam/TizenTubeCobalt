@@ -15,12 +15,27 @@ struct WideFilters {
         return (word>>8) | (word>>16) | (word>>24);
     }
 
-    // Each worker processes only its own columns. A filter centered
-    // on a tile boundary stays in the ordinary GPU wavefront. This
-    // preserves its dependencies and never touches another worker's masks.
+    // Each worker owns its columns and leaves its left boundary
+    // untouched. Reserve space for 16 Y, 4 U and 4 V jobs per block,
+    // including the left boundary of each block.
     int pack(uint32_t *base, int w, int h, uint32_t *jobs, int first, int end) {
-        const int cols=(w+63)/64, rows=(h+63)/64;
-        const int maxJobs=(end-first)*rows*24;
+        return scan<false>(base,w,h,jobs,first,end,(end-first)*((h+63)/64)*24);
+    }
+
+    // Only after all workers have joined, collect any independent
+    // jobs centered on the seam. Both sides' narrow masks are intact.
+    int finish(uint32_t *base, int w, int h, uint32_t *jobs, int first, int end, int count) {
+        int limit=(end-first)*((h+63)/64)*24;
+        if (count<0 || count>limit) return -1;
+        if (first==0 || first==end) return count;
+        int extra=scan<true>(base,w,h,jobs+2*count,first-1,first+1,limit-count);
+        return extra<0 ? -1 : count+extra;
+    }
+
+private:
+    template<bool seam>
+    int scan(uint32_t *base, int w, int h, uint32_t *jobs, int first, int end, int maxJobs) {
+        const int cols=(w+63)/64;
         if (w>4096 || h*3/2>4096) return 0;
         for (auto& bin : bins) bin.clear();
 
@@ -52,7 +67,10 @@ struct WideFilters {
                     unsigned hl=(hc<<step)|left;
                     left=(hc>>(8-step))&1u;
                     unsigned set=centers & ~conflict & (vu|vd|hc|hl);
-                    if (bx==first) set &= ~1u;
+                    // In the seam pass, read the left column only for
+                    // its neighboring mask and select just the boundary.
+                    if (seam) set=bx==first ? 0u : set&1u;
+                    else if (bx==first) set &= ~1u;
                     while (set) {
                         int c=__builtin_ctz(set);
                         set&=set-1;

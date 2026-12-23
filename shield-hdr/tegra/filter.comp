@@ -5,9 +5,17 @@
 // VP9 10-bit 4:2:0 loop filter. Adapted from FFmpeg libavcodec/vp9lpf.c
 // and vp9dsp_template.c, Copyright 2013 Ronald S. Bultje and Clément Bœsch.
 
+// Compile this source twice. The strip pipeline uses only registers.
+// A separate tile pipeline keeps the 16x16 transpose in shared memory.
+#ifdef FILTER_STRIPS
+layout(local_size_x = 64) in;
+const bool useTiles = false;
+#else
 layout(local_size_x = 128) in;
+const bool useTiles = true;
+#endif
 layout(std430, binding = 0) readonly buffer Input { uint data[]; };
-layout(binding = 1, r16ui) coherent uniform uimage2D dstFrame;
+layout(binding = 1, r16ui) writeonly uniform uimage2D dstFrame;
 layout(push_constant) uniform Params {
     int width, height, first, count, p0, p1, p2, p3;
 };
@@ -86,9 +94,22 @@ int edge(inout ivec4 lfar, inout ivec4 l, inout ivec4 r, inout ivec4 rfar,
     return int((p | q) != 0);
 }
 
+layout(binding = 5) uniform sampler2D normalizedFrame;
+ivec4 quad(ivec2 origin, ivec2 stepXY, int i, bool odd) {
+    vec2 center = vec2(origin + (2*i+1)*stepXY) / vec2(width,height*3/2);
+    vec4 block = textureGather(normalizedFrame,center);
+    vec4 scan = stepXY.x == 1 ? block.wzxy : block.wxzy;
+    ivec4 p = ivec4(scan*65535.0 + 0.5);
+    ivec2 other = subgroupShuffleXor(odd ? p.xy : p.zw,1);
+    return odd ? ivec4(other,p.zw) : ivec4(p.xy,other);
+}
+// Pairs of adjacent lines within the same job have the same active mask.
+// One 2x2 gather per lane supplies a contiguous row of four samples after
+// the exchange. The scheduler guarantees disjoint cells within a pass.
 ivec4 pixels(ivec2 at, ivec2 stepXY) {
-    return ivec4(imageLoad(dstFrame, at).x, imageLoad(dstFrame, at + stepXY).x,
-                 imageLoad(dstFrame, at + 2 * stepXY).x, imageLoad(dstFrame, at + 3 * stepXY).x);
+    int odd=int(gl_SubgroupInvocationID&1u);
+    ivec2 base=at+(1-odd)*stepXY.yx+(2*odd)*stepXY;
+    return quad(base,stepXY,0,odd!=0);
 }
 void store4(ivec2 at, ivec2 stepXY, ivec4 v) {
     imageStore(dstFrame, at + 0 * stepXY, uvec4(uint(v[0])));
@@ -109,33 +130,49 @@ uint flags(int maskBase, ivec2 cell, int ss, bool rows, bool atBorder) {
     return m & (atBorder ? 0x01000000u : 0x01010101u);
 }
 
-// One invocation owns a line. Keep its last eight samples live until
-// the next edge consumes them. No image reads after writes on this line.
-void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool atBorder) {
+// Each eight-lane strip shares one set of flags and levels. Read those
+// in parallel and exchange in registers, skipping every inactive cell.
+void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool atBorder, uint skip) {
     if (lane >= (rows ? dims.x : dims.y)) return;
     int maskBase=sbBase+16+ss*16+int(rows)*8;
     ivec2 stepXY=rows?ivec2(0,1):ivec2(1,0);
-    ivec2 at=sb+lane*stepXY.yx;
-    ivec2 cell=((lane>>3)<<ss)*stepXY.yx;
+    ivec2 origin=sb+lane*stepXY.yx;
+    // Chroma strips can end with four lanes (1080p or a padded
+    // preview width). Duplicate the four descriptors in both halves
+    // so no shuffle reads an inactive lane. Luma has all eight lanes.
+    int slot=lane&(7>>ss);
     int side=rows?dims.y:dims.x;
+    int edgeNumber=slot<<ss;
+    ivec2 cell=((lane>>3)<<ss)*stepXY.yx+edgeNumber*stepXY;
+    uint localBits=flags(maskBase,cell,ss,rows,atBorder && slot==0);
+    // FFmpeg limits partial chroma cells to the near four samples.
+    // Keep only outer 4/8-tap masks for such cells.
+    if (slot*8+4>=side) localBits &= 0x010100u;
+    uint strength=(data[sbBase+2*cell.y+(cell.x>>2)]>>(8*(cell.x&3)))&63u;
+    uint descriptor=localBits|(strength<<26);
+    uint activeBits=localBits!=0u && slot*8<side ? 1u<<slot : 0u;
+    activeBits|=subgroupShuffleXor(activeBits,1u);
+    activeBits|=subgroupShuffleXor(activeBits,2u);
+    if (ss==0) activeBits|=subgroupShuffleXor(activeBits,4u);
+    // Split jobs exchange only the samples owned by this part of the strip.
+    activeBits&=~skip;
     ivec4 lf=ivec4(0), l=ivec4(0);
     bool have=false;
     int pending=0;
-    for (int i=0; i<side; i+=8,at+=8*stepXY,cell+=stepXY<<ss) {
-        uint cur=flags(maskBase,cell,ss,rows,atBorder && i==0);
+    while (activeBits!=0u) {
+        int i=findLSB(activeBits);
+        activeBits&=activeBits-1u;
+        bool adjacent=(activeBits & (2u<<i))!=0u;
+        ivec2 at=origin+8*i*stepXY;
+        uint cur=subgroupShuffle(descriptor,(gl_SubgroupInvocationID&~7u)|uint(i));
+        int level=int(cur>>26);
         bool outer=(cur&0x010101u)!=0u;
         bool inner=(cur&0x01000000u)!=0u;
         bool wide=(cur&1u)!=0u;
-        if (cur==0u && pending==0) {have=false; continue;}
-        ivec4 a=ivec4(0), b=ivec4(0);
-        int level=int((data[sbBase+2*cell.y+(cell.x>>2)]>>(8*(cell.x&3)))&63u);
         int changed=0;
-        if (cur!=0u) {
-            a=pixels(at,stepXY);
-            // 1080 and 360 lines leave a four-sample chroma tail.
-            // FFmpeg already limits this edge to the near four taps.
-            if (i+4<side) b=pixels(at+4*stepXY,stepXY);
-        }
+        ivec4 a=pixels(at,stepXY);
+        ivec4 b=ivec4(0);
+        if (wide || inner || adjacent) b=pixels(at+4*stepXY,stepXY);
         if (outer) {
             if (!have) {
                 l=pixels(at-4*stepXY,stepXY);
@@ -149,13 +186,13 @@ void line(int sbBase, int ss, ivec2 sb, ivec2 dims, int lane, bool rows, bool at
             ivec4 unused0=ivec4(0),unused1=ivec4(0);
             if (edge(unused0,a,b,unused1,4,level)!=0) changed=2;
         }
-        pending=changed;
-        have=cur!=0u;
+        if (!adjacent && changed>0) store4(at,stepXY,a);
+        if (!adjacent && changed==2) store4(at+4*stepXY,stepXY,b);
+        pending=adjacent?changed:0;
+        have=adjacent;
         lf=a;
         l=b;
     }
-    if (pending>0) store4(at-8*stepXY,stepXY,lf);
-    if (pending==2 && (side&4)==0) store4(at-4*stepXY,stepXY,l);
 }
 
 // Most VP9 edges in high resolution material are 16-wide, aligned to
@@ -212,15 +249,6 @@ void saveTile(int base, int lane, bool rows, ivec4 a, ivec4 b, ivec4 c, ivec4 d)
     scratch[start + stride*(3+12) + (lane ^ (3+12))] = d[3];
 }
 
-layout(binding = 5) uniform sampler2D normalizedFrame;
-ivec4 quad(ivec2 origin, ivec2 stepXY, int i, bool odd) {
-    vec2 center = vec2(origin + (2*i+1)*stepXY) / vec2(width,height*3/2);
-    vec4 block = textureGather(normalizedFrame,center);
-    vec4 scan = stepXY.x == 1 ? block.wzxy : block.wxzy;
-    ivec4 p = ivec4(scan*65535.0 + 0.5);
-    ivec2 other = subgroupShuffleXor(odd ? p.xy : p.zw,1);
-    return odd ? ivec4(other,p.zw) : ivec4(p.xy,other);
-}
 void tiles() {
     int sub = int(gl_SubgroupInvocationID) & 15;
     int group = int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) >> 4;
@@ -292,12 +320,12 @@ void tiles() {
 }
 
 void main() {
-    if (p3 != 0) {
+    if (useTiles) {
         tiles();
         return;
     }
-    int id=int(gl_LocalInvocationIndex);
-    int job=int(gl_WorkGroupID.x)*16+(id>>3);
+    int id=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
+    int job=int(gl_WorkGroupID.x)*8+(id>>3);
     if (job>=count) return;
     uint cmd=data[p1+job];
     int col=int(cmd&63u),row=int((cmd>>6)&63u);
@@ -310,5 +338,5 @@ void main() {
     ivec2 origin=ivec2(col,row)*side;
     ivec2 sb=origin+ivec2((cmd&131072u)!=0u ? size.x:0,ss!=0?height:0);
     ivec2 dims=min(ivec2(side),size-origin);
-    line(sbBase,ss,sb,dims,lane,rows,rows?row==0:col==0);
+    line(sbBase,ss,sb,dims,lane,rows,rows?row==0:col==0,cmd>>18);
 }
