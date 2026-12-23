@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 
@@ -11,13 +12,15 @@ constexpr int W=3840,H=2160;
 void check(bool ok,const char* what) {
   if(!ok) { fprintf(stderr,"Failed: %s (GL 0x%x)\n",what,glGetError()); exit(1); }
 }
-GLuint program(bool fast) {
+GLuint program(int mode) {
   GLuint p=glCreateProgram();
   GLint ok;
   char info[4096]={};
   for(GLenum type:{GL_VERTEX_SHADER,GL_FRAGMENT_SHADER}) {
     GLuint s=glCreateShader(type);
-    const char* code[]={"#version 310 es\n",fast&&type==GL_FRAGMENT_SHADER?"#define TEGRA_CHROMA\n":"",
+    const char* code[]={"#version 310 es\n",type!=GL_FRAGMENT_SHADER ? "" :
+                        mode==2 ? "#define BUFFER_Y\n#define TEGRA_CHROMA\n" :
+                        mode==1 ? "#define TEGRA_CHROMA\n" : "",
                         type==GL_VERTEX_SHADER?VERTEX:FRAGMENT};
     glShaderSource(s,3,code,nullptr);
     glCompileShader(s);
@@ -32,7 +35,7 @@ GLuint program(bool fast) {
   glGetProgramiv(p,GL_LINK_STATUS,&ok);
   if(!ok) { glGetProgramInfoLog(p,sizeof info,nullptr,info); check(false,info); }
   glUseProgram(p);
-  glUniform1i(glGetUniformLocation(p,"uY"),0);
+  glUniform1i(glGetUniformLocation(p,"uY"),mode==2?7:0);
   glUniform1i(glGetUniformLocation(p,"uU"),1);
   glUniform1i(glGetUniformLocation(p,"uV"),2);
   glUniform2f(glGetUniformLocation(p,"uLumaSize"),W,H);
@@ -54,7 +57,7 @@ int main() {
   EGLContext ctx=eglCreateContext(d,config,EGL_NO_CONTEXT,version);
   check(eglMakeCurrent(d,s,s,ctx),"context");
   printf("%s %s\n",glGetString(GL_RENDERER),glGetString(GL_VERSION));
-  GLuint p[]={program(false),program(true)},fbo,rbo,vbo,y,uv[4];
+  GLuint p[]={program(0),program(1),program(2)},fbo,rbo,vbo,y,uv[4];
   glGenFramebuffers(1,&fbo);
   glBindFramebuffer(GL_FRAMEBUFFER,fbo);
   glGenRenderbuffers(1,&rbo);
@@ -91,22 +94,45 @@ int main() {
       planes[i][j*w+x]=val;
     }
   }
-  auto upload=[&] {
+  auto storage=reinterpret_cast<PFNGLBUFFERSTORAGEEXTPROC>(eglGetProcAddress("glBufferStorageEXT"));
+  GLuint pbo=0; glGenBuffers(1,&pbo);glBindBuffer(GL_PIXEL_UNPACK_BUFFER,pbo);
+  int total=W*H*3;
+  GLbitfield flags=GL_MAP_WRITE_BIT|GL_MAP_PERSISTENT_BIT_EXT|GL_MAP_COHERENT_BIT_EXT;
+  storage(GL_PIXEL_UNPACK_BUFFER,total,nullptr,flags);
+  auto mem=static_cast<uint8_t*>(glMapBufferRange(GL_PIXEL_UNPACK_BUFFER,0,total,flags));
+  check(mem,"map");
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+  auto tbuf=(PFNGLTEXBUFFEREXTPROC)eglGetProcAddress("glTexBufferEXT");GLuint luma=0;
+  glGenTextures(1,&luma);glActiveTexture(GL_TEXTURE7);glBindTexture(GL_TEXTURE_BUFFER_EXT,luma);
+  tbuf(GL_TEXTURE_BUFFER_EXT, GL_R16UI,pbo);check(glGetError()==0,"texbuffer");
+  auto upload=[&](bool direct=false) {
+    size_t offset=0;
+    if(direct) {
+      for(int i=0;i<3;i++){
+        memcpy(mem+offset,planes[i].data(),planes[i].size()*2);
+        offset+=planes[i].size()*2;
+      }
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER,pbo);
+      offset=0;
+    }
     for(int i=0;i<3;i++) {
       glActiveTexture(GL_TEXTURE0+i);
       glBindTexture(GL_TEXTURE_2D,i?uv[i-1]:y);
-      glTexSubImage2D(GL_TEXTURE_2D,0,0,0,i?W/2:W,i?H/2:H,GL_RED_INTEGER,GL_UNSIGNED_SHORT,planes[i].data());
+      if(i||!direct)glTexSubImage2D(GL_TEXTURE_2D,0,0,0,i?W/2:W,i?H/2:H,GL_RED_INTEGER,GL_UNSIGNED_SHORT,direct?(void*)offset:planes[i].data());
+      offset+=planes[i].size()*2;
     }
+    if(direct)glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
   };
+  upload(true);
   upload();
   glFinish();
   auto draw=[&](int mode,bool stream) {
     auto start=std::chrono::steady_clock::now();
-    if(stream) upload();
+    if(stream) upload(mode==2);
     glUseProgram(p[mode]);
     for(int i=0;i<2;i++) {
       glActiveTexture(GL_TEXTURE1+i);
-      glBindTexture(GL_TEXTURE_2D,uv[i+mode*2]);
+      glBindTexture(GL_TEXTURE_2D,uv[i+(mode?2:0)]);
     }
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     glFinish();
@@ -115,24 +141,24 @@ int main() {
     return ms;
   };
   for(bool stream:{false,true}) {
-    std::vector<double> ms[2];
-    for(int j=-6;j<20;j++) for(int k=0;k<2;k++) {
-      int mode=(j&1)^k;
+    std::vector<double> ms[3];
+    for(int j=-6;j<20;j++) for(int k=0;k<3;k++) {
+      int mode=(j+6+k)%3;
       double t=draw(mode,stream);
       if(j>=0) ms[mode].push_back(t);
     }
-    for(int mode=0;mode<2;mode++) {
+    for(int mode=0;mode<3;mode++) {
       auto& m=ms[mode];
       std::sort(m.begin(),m.end());
       double sum=0;
       for(auto t:m) sum+=t;
       printf("%s %s 20 trials ms mean %.3f median %.3f min %.3f max %.3f\n",
-             stream?"upload+draw":"draw",mode?"views":"gather",sum/m.size(),(m[9]+m[10])/2,m.front(),m.back());
+             stream?"upload+draw":"draw",mode==2?"mapped":mode?"views":"gather",sum/m.size(),(m[9]+m[10])/2,m.front(),m.back());
     }
   }
-  std::vector<uint32_t> result[2];
-  for(int mode=0;mode<2;mode++) {
-    draw(mode,false);
+  std::vector<uint32_t> result[3];
+  for(int mode=0;mode<3;mode++) {
+    draw(mode,true);
     result[mode].resize(W*H);
     glReadPixels(0,0,W,H,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,result[mode].data());
     check(glGetError()==GL_NO_ERROR,"10-bit readback");
@@ -151,9 +177,13 @@ int main() {
     changed+=err!=0;
     aboveOne+=err>1;
   }
+  check(result[1]==result[2],"mapped transfer changed a pixel");
   check(peak>900,"nonempty baseline");
   printf("RGB 10-bit max error %d mean absolute %.6f, %d/%d pixels changed, %d above 1\n",
          worst,double(sum)/(3*W*H),changed,W*H,aboveOne);
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER,pbo);
+  check(glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER),"unmap");
+  glDeleteBuffers(1,&pbo);
   eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
   eglDestroyContext(d,ctx);
   eglDestroySurface(d,s);

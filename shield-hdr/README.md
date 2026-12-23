@@ -27,11 +27,18 @@ For a playback check, inspect `adb logcat -s ShieldHDR:I HDRTube:W HdrTubeDirect
 
 ## Tegra rendering and tests
 
-The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The original integer shader remains the fallback. Filtering can differ by a few 10-bit code values.
+The released NVIDIA VP9 decoder on the tested Shield rejected a small 10-bit profile 2 sample. The software decoder still produces the 10-bit picture. On Tegra, the GL renderer exposes the original chroma textures to hardware linear filtering via normalized views, without making extra copies. The render thread copies into a write-only mapped buffer and passes the luma plane to the shader directly. A GPU fence protects reuse. If that path is unavailable or the slot is busy, the player falls back to uploading individual planes. The original integer shader remains the fallback for devices without texture views. Filtering can differ by a few 10-bit code values.
 
-Two standalone GPU tests run offscreen with the Android NDK and an authorized Shield. Run these from this directory, supplying the target serial and ADB server port.
+The standalone GPU tests run offscreen with the Android NDK and an authorized Shield. Run these from this directory, supplying the target serial and ADB server port.
 
-- `gpu-probe/chroma.sh ./player SERIAL PORT` compares both rendering paths at 3840×2160. It measures frame upload and drawing separately from drawing alone and checks RGB differences.
+- `gpu-probe/chroma.sh ./player SERIAL PORT` compares integer sampling, hardware chroma filtering and mapped luma at 3840×2160. It measures frame upload and drawing separately from drawing alone and checks RGB differences.
 - `gpu-probe/run.sh SERIAL PORT` tests a compute shader for single-reference VP9 luma prediction on synthetic 16×16 motion commands. The probe checks CPU reference values at the edges and across the image. It omits entropy decoding, inverse transforms, residuals, chroma, in-loop filtering and display. This kernel is experimental and separate from playback.
+- `gpu-probe/mapped.sh SERIAL PORT` and `gpu-probe/ahb.sh SERIAL PORT` check CPU read and write costs plus GPU correctness on persistent GL memory and Android hardware buffers respectively. The player keeps CPU references in cached decoder memory because mapped memory performs poorly on tiled reads.
 
-Both tests use synthetic inputs. Use the display and dropped-frame checks above for actual playback.
+These tests use synthetic inputs. Use the display and dropped-frame checks above for actual playback.
+
+## Shield TV Pro results
+
+The tested Android 11 Shield identified its GPU as Tegra X1 rev B. In a 20-trial offscreen run, median upload plus draw was 20.75 ms with integer sampling, 20.61 ms with normalized chroma views and 16.25 ms with mapped luma. The two filtered paths produced identical pixels. Their largest difference from integer sampling was two 10-bit RGB code values. These numbers exclude compressed decoding and HDMI presentation. The motion probe measured 6.93 ms median over ten synthetic luma frames in a separate run.
+
+The player found a 2560×1440 60 fps PQ live broadcast and aligned its clock within 22 ms, but the HDR layer rendered 7.6–11.4 fps over two sampling windows. The player kept the original SDR video visible. The GPU measurements do not establish smooth 4K60 HDR playback.
