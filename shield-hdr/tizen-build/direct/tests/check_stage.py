@@ -29,13 +29,15 @@ class DirectHook(unittest.TestCase):
             shutil.copy2(STAGE/relative, path)
             self.files[path] = path.read_bytes()
         self.bridge = self.src/MEDIA/"MediaCodecBridge.smali"
+        self.surface = self.src/MEDIA/"VideoSurfaceView.smali"
 
-    def test_only_bridge_and_provider_visibility(self):
+    def test_only_bridge_and_surface_with_private_decoder(self):
         before = self.bridge.read_text()
+        manifest = self.manifest.read_bytes()
         inject.main(self.src)
         after = self.bridge.read_text()
         for path, data in self.files.items():
-            if path != self.bridge:
+            if path not in (self.bridge, self.surface):
                 self.assertEqual(data, path.read_bytes())
         for method in ["queueSecureInputBuffer", "setupTunnelingPlayback", "configureAudio", "configureVideo"]:
             pattern = r"^\.method [^\n]+ "+method+r"\([\s\S]*?^\.end method"
@@ -43,11 +45,35 @@ class DirectHook(unittest.TestCase):
             self.assertIn(original, after)
         self.assertIn("invoke-static/range {p0 .. p16}, "+inject.D+"->create", after)
         self.assertEqual(1, after.count(inject.D+"->create"))
-        authorities = [p.get(inject.A+"authorities") for p in ET.parse(self.manifest).findall("queries/provider")]
-        self.assertEqual(1, authorities.count("app.hdrtube.local4k.probe"))
+        self.assertEqual(manifest, self.manifest.read_bytes())
+        self.assertNotIn(b"app.hdrtube.local4k", manifest)
         with self.assertRaises(SystemExit):
             inject.main(self.src)
         self.assertEqual(after, self.bridge.read_text())
+
+    def test_only_adds_guarded_hdr_order_to_surface(self):
+        original = self.surface.read_text()
+        inject.main(self.src)
+        updated = self.surface.read_text()
+        field = ".field private mShieldOrderThread:Ljava/lang/Thread;\n"
+        self.assertEqual(updated.count(field), 1)
+        self.assertTrue(updated.replace(field, "").startswith(original))
+        extra = updated.replace(field, "")[len(original):]
+        self.assertEqual(re.findall(r"^\.method (.*)$", extra, re.M), [
+            "public final shieldSetZOrder(Z)V", "public getLocationInSurface([I)V"])
+        self.assertEqual(extra.count("->setVisibility(I)V"), 1)
+        self.assertIn("->SDK_INT:I", extra)
+        self.assertIn("const/16 v1, 0x1e", extra)
+        self.assertIn(".catchall {:refresh .. :end_refresh} :cleanup", extra)
+        self.assertNotIn("setTranslation", extra)
+
+    def test_changed_surface_aborts_before_mutating_bridge(self):
+        changed = self.surface.read_bytes()+b"\n"
+        self.surface.write_bytes(changed)
+        with self.assertRaisesRegex(SystemExit, "VideoSurfaceView"):
+            inject.main(self.src)
+        self.assertEqual(changed, self.surface.read_bytes())
+        self.assertEqual(self.files[self.bridge], self.bridge.read_bytes())
 
     def test_changed_abi_leaves_every_file_untouched(self):
         last = self.src/MEDIA/"MediaCodecOutputTracker.smali"
@@ -58,9 +84,10 @@ class DirectHook(unittest.TestCase):
         self.assertEqual(manifest, self.manifest.read_bytes())
         self.assertEqual(self.files[self.bridge], self.bridge.read_bytes())
 
-    def test_changed_version_and_missing_permission_stop(self):
+    def test_changed_version_or_exposed_decoder_stop(self):
         original = self.manifest.read_text()
-        for value in [original.replace("2.0.3", "2.0.4"), original.replace("app.hdrtube.local4k.PROBE", "other")]:
+        for value in [original.replace("2.0.3", "2.0.4"), original.replace("ShieldDecoderProvider", "other"),
+                      original.replace('":decoder"', '":other"'), original.replace('exported="false"', 'exported="true"')]:
             self.manifest.write_text(value)
             with self.assertRaises(SystemExit):
                 inject.main(self.src)

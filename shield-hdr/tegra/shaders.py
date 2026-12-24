@@ -3,7 +3,7 @@
 import pathlib
 import struct
 
-names = ("inter4", "inter8", "inter16", "intra", "filter", "output", "large", "strips", "narrow", "direct4", "direct8", "direct16")
+names = ("inter4", "inter8", "inter16", "intra", "filter", "output", "large", "strips", "narrow", "direct4", "direct8", "direct16", "compound8")
 for name in names:
     raw = pathlib.Path(name + ".spv").read_bytes()
     print("static const uint32_t shader_" + name + "[] = {")

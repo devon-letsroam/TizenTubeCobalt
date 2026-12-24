@@ -103,7 +103,7 @@ layout(binding = 5) uniform sampler2D normalizedFrame;
 ivec4 quad(ivec2 origin, ivec2 stepXY, int i, bool odd) {
     // Reciprocal extents belong to the current decoded image. Its
     // padded width can differ from the visible width at preview sizes.
-    vec2 center=vec2(origin+(2*i+1)*stepXY)*intBitsToFloat(ivec2(p2,p3));
+    vec2 center=vec2(origin+ivec2(8,0)+(2*i+1)*stepXY)*intBitsToFloat(ivec2(p2,p3));
     vec4 block = textureGather(normalizedFrame,center);
     vec4 scan = stepXY.x == 1 ? block.wzxy : block.wxzy;
     ivec4 p = ivec4(scan*65535.0 + 0.5);
@@ -119,6 +119,7 @@ ivec4 pixels(ivec2 at, ivec2 stepXY) {
     return quad(base,stepXY,0,odd!=0);
 }
 void store4(ivec2 at, ivec2 stepXY, ivec4 v) {
+    at.x+=8;
     imageStore(dstFrame, at + 0 * stepXY, uvec4(uint(v[0])));
     imageStore(dstFrame, at + 1 * stepXY, uvec4(uint(v[1])));
     imageStore(dstFrame, at + 2 * stepXY, uvec4(uint(v[2])));
@@ -365,6 +366,7 @@ void get8(int base,int lane,bool rows,out ivec4 a,out ivec4 b) {
 }
 int tap8(inout ivec4 a,inout ivec4 b,int level) {
     ivec4 u=ivec4(0),v=ivec4(0);
+    if (level<0) return 0;
     return edge(u,a,b,v,8>>(level>>6),level&63);
 }
 void narrowTiles(){
@@ -387,6 +389,8 @@ void narrowTiles(){
     int bits=int(cmd>>20)>>(lane>>2);
     vertical|=(bits&1)<<6;
     horizontal|=(bits&4)<<4;
+    if ((bits&16)!=0) vertical=-1;
+    if ((bits&64)!=0) horizontal=-1;
     int mode=c!=0?0:r!=0?1:2;
     ivec2 origin=ivec2(8*x-4+((int(cmd>>19)&1)*(width>>1)),8*y-4+ss*height);
     ivec2 p=origin+ivec2(0,lane);

@@ -2,13 +2,10 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
 // One 32x32 single-reference block fully inside its source plane.
-// Each lane produces a 2x2 quad. Two extra warps compute the vertical
-// filter halo. Four neighboring lanes share their horizontal taps.
-#undef TILE
-#define TILE 32
-#define LANES (TILE*PITCH/4)
-#define PITCH (TILE+8)
-layout(local_size_x = LANES) in;
+// Two 32-lane subgroups each cover a 16x32 band. A lane computes
+// four 2x2 predictions, eight rows apart. The extra gather below the
+// band supplies the vertical filter halo without shared memory.
+layout(local_size_x = 64) in;
 layout(std430, binding=0) readonly buffer Input { uint data[]; };
 // One motion record is shared by every lane in its job.
 layout(std140,set=1,binding=0) uniform Blocks { uvec4 block[4096]; };
@@ -21,10 +18,6 @@ layout(binding=4) uniform sampler2D ref2;
 layout(push_constant) uniform Params {
     int width, height, first, count, p0, p1, p2, p3;
 };
-
-#define W (TILE/2)
-#define SW (PITCH/2)
-shared vec4 tmp[W*SW];
 
 vec4 gatherAt(int index, vec2 p) {
     if (index == 0) return vec4(textureGather(ref0,p));
@@ -53,50 +46,45 @@ vec4 across(vec4 a, vec4 e, int k) {
     return filter8(a,vec4(a.y,b.x,a.w,b.z),b,vec4(b.y,c.x,b.w,c.z),
                    c,vec4(c.y,d.x,c.w,d.z),d,vec4(d.y,e.x,d.w,e.z),k,true);
 }
-vec4 down(vec4 a, int j, int k) {
-    vec4 b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
-    return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
-                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
-}
-
 void tapEndpoints(sampler2D tex,vec2 center,out vec4 a,out vec4 b) {
     a=textureGatherOffset(tex,center,ivec2(-4,0)).wzxy;
     b=textureGatherOffset(tex,center,ivec2( 4,0)).wzxy;
 }
-ivec4 predict(int index, ivec2 start, int cx, int cy, int lane) {
-    vec2 scale=intBitsToFloat(ivec2(p1,p2));
-    if (cy==0 && lane>=W*W) return ivec4(0);
-    ivec2 p=start+2*ivec2(lane%W,lane/W);
+
+vec4 row(int index,ivec2 p,int cx,vec2 scale) {
     vec4 a;
     if (cx!=0) {
         vec4 e;
-        vec2 center=vec2(p+ivec2(4,0))*scale;
+        vec2 center=vec2(p+ivec2(12,0))*scale;
         if (index==0) tapEndpoints(ref0,center,a,e);
         else if (index==1) tapEndpoints(ref1,center,a,e);
         else tapEndpoints(ref2,center,a,e);
         a=across(a,e,cx*4);
-    } else a=gatherAt(index,vec2(p)*scale).wzxy*65535.0+0.5;
-    if (cy==0) return ivec4(a);
-    a=floor(a);
-    tmp[lane]=a;
-    barrier();
-    return lane<W*W ? ivec4(down(a,lane,cy*4)):ivec4(0);
+    } else a=gatherAt(index,vec2(p+ivec2(8,0))*scale).wzxy*65535.0+0.5;
+    return a;
 }
+vec4 vertical(vec4 a,vec4 tail,int k) {
+    uint lane=gl_SubgroupInvocationID;
+    vec4 b=subgroupShuffle(lane<8u?tail:a,(lane+8u)&31u);
+    vec4 c=subgroupShuffle(lane<16u?tail:a,(lane+16u)&31u);
+    vec4 d=subgroupShuffle(lane<24u?tail:a,(lane+24u)&31u);
+    vec4 e=tail;
 
-void main() {
-    int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
-    uvec4 cmd=block[first/4+int(gl_WorkGroupID.x)];
-    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
-    ivec2 start=ivec2(cmd.y&65535u,cmd.y>>16);
-    int cx=int(cmd.z&255u),cy=int(cmd.z>>8);
-    int ref=int((cmd.x>>25)&3u);
-    ivec2 delta=2*ivec2(lane%W,lane/W);
-    ivec4 value=predict(ref,start,cx,cy,lane);
-    if(lane>=W*W) return;
-    uint r=cmd.w;
+    return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),c,
+                   vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
+}
+void writePrediction(ivec2 pos,ivec2 delta,uint r,ivec4 value) {
     if (r!=0u) {
         int n=int(r&0xffffffu);
-        if ((r>>24)==128u) {
+        int stride=int((r>>24)&127u);
+        // Compact inter residuals have one signed byte per row
+        // (pitch 1) or column (pitch 2). The original DC pitch is 0.
+        if (stride==1 || stride==2) {
+            int axis=stride==1?delta.y:delta.x;
+            int bits=int(data[n+(axis>>2)])>>((axis&2)*8);
+            int a=bitfieldExtract(bits,0,8), b=bitfieldExtract(bits,8,8);
+            value+=stride==1?ivec4(a,a,b,b):ivec4(a,b,a,b);
+        } else if ((r>>24)==128u) {
             // A zero-pitch DC entry is indexed by an 8-bit signed delta.
             value+=bitfieldExtract(n-512,2,8);
         } else if (int(r)<0) {
@@ -109,16 +97,44 @@ void main() {
             uint v=data[j],w=data[j+16];
             value+=ivec4(v&65535u,v>>16,w&65535u,w>>16)-2048;
         }
+        value=clamp(value,0,1023);
     }
-    uvec4 v=uvec4(clamp(value,0,1023));
-    // Exchange the odd and even columns of neighboring half-rows. Each
-    // store now covers contiguous pixels instead of alternate columns.
-    bool right=(lane&(W/2))!=0;
-    uvec2 hx=subgroupShuffleXor(right?v.xz:v.yw,W/2);
-    v=right?uvec4(hx.x,v.y,hx.y,v.w):uvec4(v.x,hx.x,v.z,hx.y);
-    ivec2 outPos=pos+ivec2((delta.x&(W-1))+int(right),delta.y);
-    imageStore(dstFrame,outPos,uvec4(v.x));
-    imageStore(dstFrame,outPos+ivec2(W,0),uvec4(v.y));
-    imageStore(dstFrame,outPos+ivec2(0,1),uvec4(v.z));
-    imageStore(dstFrame,outPos+ivec2(W,1),uvec4(v.w));
+    pos.x+=8;
+    uvec4 v=uvec4(value);
+    imageStore(dstFrame,pos+delta,uvec4(v.x));
+    imageStore(dstFrame,pos+delta+ivec2(1,0),uvec4(v.y));
+    imageStore(dstFrame,pos+delta+ivec2(0,1),uvec4(v.z));
+    imageStore(dstFrame,pos+delta+1,uvec4(v.w));
+}
+
+void main() {
+    int lane=int(gl_SubgroupInvocationID);
+    uvec4 cmd=block[first/4+int(gl_WorkGroupID.x)];
+    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
+    ivec2 start=ivec2(cmd.y&65535u,cmd.y>>16);
+    int cx=int(cmd.z&255u),cy=int(cmd.z>>8);
+    int ref=int((cmd.x>>25)&3u);
+
+    ivec2 delta=2*ivec2(8*int(gl_SubgroupID)+lane%8,lane/8);
+    vec2 scale=intBitsToFloat(ivec2(p1,p2));
+    ivec2 p=start+delta;
+    vec4 a0=row(ref,p+ivec2(0,0),cx,scale);
+    vec4 a1=row(ref,p+ivec2(0,8),cx,scale);
+    vec4 a2=row(ref,p+ivec2(0,16),cx,scale);
+    vec4 a3=row(ref,p+ivec2(0,24),cx,scale);
+    if (cy!=0) {
+        vec4 a4=floor(row(ref,p+ivec2(0,32),cx,scale));
+        a0=floor(a0);
+        a1=floor(a1);
+        a2=floor(a2);
+        a3=floor(a3);
+        a0=vertical(a0,a1,cy*4);
+        a1=vertical(a1,a2,cy*4);
+        a2=vertical(a2,a3,cy*4);
+        a3=vertical(a3,a4,cy*4);
+    }
+    writePrediction(pos,delta,cmd.w,ivec4(a0));
+    writePrediction(pos,delta+ivec2(0,8),cmd.w,ivec4(a1));
+    writePrediction(pos,delta+ivec2(0,16),cmd.w,ivec4(a2));
+    writePrediction(pos,delta+ivec2(0,24),cmd.w,ivec4(a3));
 }

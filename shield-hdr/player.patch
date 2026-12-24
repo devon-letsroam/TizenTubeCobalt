@@ -8,7 +8,7 @@ index 9ec1e44..fb080a6 100644
  .idea/
 +.kotlin/
 diff --git a/app/build.gradle.kts b/app/build.gradle.kts
-index 079447e..70a97f8 100644
+index 079447e..ad7dde5 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
 @@ -1,4 +1,3 @@
@@ -16,7 +16,7 @@ index 079447e..70a97f8 100644
  import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
  plugins {
-@@ -12,12 +11,11 @@ val abis = (findProperty("hdrtube.abis") as String? ?: "arm64-v8a,armeabi-v7a").
+@@ -12,16 +11,20 @@ val abis = (findProperty("hdrtube.abis") as String? ?: "arm64-v8a,armeabi-v7a").
  android {
    namespace = "app.hdrtube"
    compileSdk = 36
@@ -30,7 +30,16 @@ index 079447e..70a97f8 100644
      minSdk = 24
      targetSdk = 34
      versionCode = 1
-@@ -29,47 +27,12 @@ android {
+     versionName = "0.1.0"
++    // The fork needs the signed decoder provider only. A standalone build
++    // can opt into the original launcher and YouTube link handler.
++    val standalone = project.findProperty("hdrtube.standalone") == "true"
++    manifestPlaceholders["standalonePlayer"] = standalone.toString()
++    manifestPlaceholders["decoderLabel"] = if (standalone) "@string/app_name" else "TizenTube HDR Decoder"
+     ndk { abiFilters += abis }
+     // The app's own Google OAuth client, so users can sign in without any setup.
+     // Supplied at build time (CI secret or ~/.gradle/gradle.properties), never committed.
+@@ -29,47 +32,12 @@ android {
        .replace("\\", "").replace("\"", "")
      buildConfigField("String", "OAUTH_CLIENT_ID", "\"${cfg("HDRTUBE_OAUTH_CLIENT_ID")}\"")
      buildConfigField("String", "OAUTH_CLIENT_SECRET", "\"${cfg("HDRTUBE_OAUTH_CLIENT_SECRET")}\"")
@@ -79,7 +88,7 @@ index 079447e..70a97f8 100644
      }
    }
 
-@@ -87,47 +50,9 @@ android {
+@@ -87,47 +55,9 @@ android {
    }
    androidResources { noCompress += "ivf" }
 
@@ -129,7 +138,7 @@ index 079447e..70a97f8 100644
 
  kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
-@@ -157,6 +82,8 @@ dependencies {
+@@ -157,6 +87,8 @@ dependencies {
 
  android.testOptions.unitTests.isIncludeAndroidResources = true
  android.testOptions.unitTests.all {
@@ -139,10 +148,10 @@ index 079447e..70a97f8 100644
      .mapKeys { e -> e.key.toString() })
    it.testLogging { showStandardStreams = true }
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index a6a0247..439bcb5 100644
+index a6a0247..a7ea572 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -6,6 +6,8 @@
+@@ -6,19 +6,25 @@
      <uses-feature android:name="android.software.leanback" android:required="false" />
      <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -151,7 +160,9 @@ index a6a0247..439bcb5 100644
      <application
          android:name=".App"
          android:banner="@drawable/banner"
-@@ -14,6 +16,9 @@
+         android:icon="@drawable/icon"
+-        android:label="@string/app_name"
++        android:label="${decoderLabel}"
          android:supportsRtl="true"
          android:theme="@style/Theme.HdrTube">
 
@@ -161,6 +172,20 @@ index a6a0247..439bcb5 100644
          <!-- Lets simpleperf profile the decoder from adb shell; grants no debugging access. -->
          <profileable android:shell="true" />
 
+         <activity
+             android:name=".ui.MainActivity"
++            android:enabled="${standalonePlayer}"
+             android:exported="true"
+             android:screenOrientation="landscape">
+             <intent-filter>
+@@ -30,6 +36,7 @@
+
+         <activity
+             android:name=".ui.PlayerActivity"
++            android:enabled="${standalonePlayer}"
+             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+             android:exported="true"
+             android:screenOrientation="landscape"
 diff --git a/app/src/main/cpp/fastpresent_jni.cc b/app/src/main/cpp/fastpresent_jni.cc
 new file mode 100644
 index 0000000..6588043
@@ -1082,13 +1107,14 @@ index 0000000..2b2ef1d
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/DirectStream.kt b/app/src/main/java/app/hdrtube/decoder/DirectStream.kt
 new file mode 100644
-index 0000000..9d9951e
+index 0000000..0c343f7
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/DirectStream.kt
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,182 @@
 +package app.hdrtube.decoder
 +
 +import java.nio.ByteBuffer
++import java.util.concurrent.atomic.AtomicReferenceArray
 +
 +/** The direct Cobalt path knows the color metadata before it sees the first VP9 packet.
 + * The uncompressed header supplies the real dimensions. Never use a decoder size hint. */
@@ -1099,6 +1125,135 @@ index 0000000..9d9951e
 +  const val RING = SLOTS * CAPACITY
 +  const val PICTURES = 8
 +
++  /** On Shield, Cobalt can release the first five pictures against its
++   * provisional clock and then advance by several refreshes when audio
++   * starts. Give Android a short runway only if that first release is
++   * already late. This changes only the requested display time. */
++  class Startup {
++    private var samples = 0
++    private var pts = 0L
++    private var previous = 0L
++    private var lead = 0L
++    private var frames = 0
++    var done = false
++      private set
++
++    // The reserve is already available. Never wait for additional packets
++    // or assume a nominal 60 fps track really starts at that rate.
++    fun sample(ptsUs: Long) {
++      if (samples >= 5 || done) return
++      if (samples > 0 && ptsUs - pts !in 16_000L..17_000L) done = true
++      pts = ptsUs
++      samples++
++    }
++
++    fun present(deadline: Long, now: Long, interval: Long): Long {
++      if (done) return deadline
++      if (samples < 5 || interval !in 16_600_000L..16_800_000L ||
++          deadline <= 0 || frames > 0 && deadline <= previous) {
++        done = true
++        return deadline
++      }
++      if (frames == 0) {
++        if (now - deadline !in 0L..25_000_000L) {
++          done = true
++          return deadline
++        }
++        // Quantize the initial correction to Cobalt's refresh grid. Shield
++        // measurements put this jump at three or four refreshes depending
++        // on where in the first interval the provisional release arrived.
++        lead = if (now - deadline < interval * 3 / 4) 3 * interval else 4 * interval
++      } else {
++        val step = deadline - previous
++        val queued = previous + lead
++        // Hand control back as soon as the audio clock catches up. If it
++        // never jumps, taper off without issuing a backwards timestamp.
++        if (step > 18_000_000L) lead -= step - interval
++        // Corrections sometimes arrive in two steps, when playback starts
++        // and when the first twelve queued pictures have been released.
++        if (frames >= 12) lead -= minOf(3_000_000L, step)
++        // A provisional release can be late while its corrected target is
++        // still ahead. Dropping that correction repeats the previous target
++        // and opens a gap when Cobalt starts its audio clock.
++        val ahead = deadline + lead - now
++        if (deadline - now > 80_000_000L || ahead > 90_000_000L ||
++            (now - deadline > 25_000_000L && ahead <= 0L)) {
++          lead = 0
++        }
++        lead = maxOf(lead, queued - deadline)
++        if (lead <= 0) {
++          done = true
++          return deadline
++        }
++      }
++      previous = deadline
++      frames++
++      return deadline + lead
++    }
++  }
++
++  /** Cobalt can release multiple pictures while Android is still presenting
++   * one. Only a positive, already overdue release of the immediate successor
++   * can supersede a late draw. A seek, discard, pause or missing picture
++   * must never turn into a guessed release. */
++  class Releases(private val fps: Float) {
++    class Ticket(val gen: Int, val index: Int, val deadline: Long)
++    private val slots = AtomicReferenceArray<Ticket?>(16)
++    private val declared = if (fps in 50f..60f) (1_000_000_000L / fps.toDouble()).toLong() else 0L
++    @Volatile var interval = declared
++      private set
++    private var lastUs = Long.MIN_VALUE
++    private var candidate = 0L
++    private var count = 0
++
++    // Cobalt can report zero. Use visible pictures only. WebM commonly
++    // rounds to whole milliseconds. Never change the HDMI mode on a guess.
++    fun reset() {
++      interval = declared
++      lastUs = Long.MIN_VALUE
++      count = 0
++      candidate = 0L
++    }
++    fun picture(ptsUs: Long) {
++      if (fps != 0f) return
++      val delta = if (lastUs != Long.MIN_VALUE && ptsUs > lastUs) ptsUs - lastUs else 0L
++      lastUs = ptsUs
++      val step = when (delta) {
++        in 16_000L..17_000L -> 16_666_667L
++        // A 48 fps source alternates between 20 and 21 ms. Avoid
++        // classifying its rounded timestamps as a 50 fps recording.
++        in 19_900L..20_100L -> 20_000_000L
++        else -> 0L
++      }
++      if (candidate != step) {
++        candidate = step
++        count = 0
++        interval = 0L
++      }
++      if (step == 0L) {
++        interval = 0L
++      } else if (count < 4 && ++count == 4) {
++        interval = step
++      }
++    }
++    fun add(gen: Int, index: Int, deadline: Long): Ticket? {
++      if (interval == 0L || deadline <= 0) return null
++      return Ticket(gen, index, deadline).also { slots.set(index and 15, it) }
++    }
++    fun take(ticket: Ticket?) {
++      if (ticket != null) slots.compareAndSet(ticket.index and 15, ticket, null)
++    }
++    fun superseded(ticket: Ticket?, now: Long, last: Long): Boolean {
++      val interval = this.interval
++      if (ticket == null || interval == 0L || last <= 0 || now - last !in 0..2 * interval ||
++          now - ticket.deadline <= 3 * interval) return false
++      val index = ticket.index + 1
++      val next = slots.get(index and 15) ?: return false
++      return next.gen == ticket.gen && next.index == index && next.deadline > ticket.deadline &&
++        next.deadline <= now - 2 * interval
++    }
++  }
++
 +  fun supports(transfer: Int, primaries: Int, range: Int) =
 +    transfer == 6 && primaries == 6 && (range == 0 || range == 2)
 +
@@ -1108,6 +1263,11 @@ index 0000000..9d9951e
 +  }
 +
 +  data class Size(val width: Int, val height: Int)
++
++  // Preserve VP9's visible dimensions. Native code pads the chroma planes
++  // internally when a crop has an odd width or height.
++  fun supportsSize(width: Int, height: Int): Boolean =
++    minOf(width, height) in 64..2160 && maxOf(width, height) <= 3840
 +
 +  // A return value of null is an inter picture or show-existing-frame.
 +  // The native decoder validates all frames, including superframe members.
@@ -1127,10 +1287,7 @@ index 0000000..9d9951e
 +    val height = dimension(6)
 +    // Cobalt can begin with an adaptive keyframe before the user-selected
 +    // track arrives. Pass its real size to Cobalt, without requesting a tier.
-+    require(width == 3840 && height == 2160 || width == 2560 && height == 1440 ||
-+      width == 1920 && height == 1080 || width == 1280 && height == 720 ||
-+      width == 854 && height == 480 || width == 640 && height == 360 ||
-+      width == 426 && height == 240 || width == 256 && height == 144) {
++    require(supportsSize(width, height)) {
 +      "unsupported VP9 size ${width}x$height"
 +    }
 +    return Size(width, height)
@@ -1138,10 +1295,10 @@ index 0000000..9d9951e
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
 new file mode 100644
-index 0000000..95808bb
+index 0000000..929ec61
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/DirectVp9.kt
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,574 @@
 +package app.hdrtube.decoder
 +
 +import android.media.MediaCodec
@@ -1162,9 +1319,9 @@ index 0000000..95808bb
 +import java.util.concurrent.atomic.AtomicInteger
 +
 +/**
-+ * Signature-private, clear VP9 profile 2 endpoint for Cobalt's video decoder.
-+ * The 32-bit host writes compressed access units directly to shared input slots.
-+ * Only the 64-bit process owns decoded GPU pictures. Cobalt releases each output
++ * App-private, clear VP9 profile 2 endpoint for Cobalt's video decoder.
++ * The host writes compressed access units directly to shared input slots.
++ * Only the codec process owns decoded GPU pictures. Cobalt releases each output
 + * at its normal audio-clock deadline. No second player or network connection.
 + */
 +internal class DirectVp9 private constructor(
@@ -1175,6 +1332,9 @@ index 0000000..95808bb
 +  private val fps: Float,
 +  private val metadata: FloatArray?,
 +  private val frameEvents: Boolean,
++  private val firstPictureOnly: Boolean,
++  private val maxPictures: Int,
++  private val notifyDetached: Boolean,
 +) : Binder(), IBinder.DeathRecipient {
 +  companion object {
 +    private const val TAG = "ShieldHDR"
@@ -1196,10 +1356,13 @@ index 0000000..95808bb
 +        }
 +        val client = data.getBinder("callback") ?: return null
 +        val md = data.getByteArray("hdrStaticInfo")?.let {
-+          HdrVideoRenderer.parseHdrStaticInfo(it, allowDefault = false)?.writeTo(FloatArray(12))
++          HdrStaticInfo.parse(it, allowDefault = false)?.writeTo(FloatArray(12))
 +        }
 +        val rate = data.getInt("fps").takeIf { it in 1..60 }?.toFloat() ?: 0f
-+        val endpoint = DirectVp9(getCallingUid(), client, bytes, target, rate, md, data.getBoolean("frameEvents"))
++        val limit = data.getInt("maxPictures", DirectStream.PICTURES).coerceIn(DirectStream.PICTURES, 12)
++        val endpoint = DirectVp9(getCallingUid(), client, bytes, target, rate, md,
++          data.getBoolean("frameEvents"), data.getBoolean("firstPictureOnly"), limit,
++          data.getBoolean("notifyDetached"))
 +        transferred = true
 +        try {
 +          client.linkToDeath(endpoint, 0)
@@ -1222,19 +1385,34 @@ index 0000000..95808bb
 +
 +  private data class Packet(val index: Int, val offset: Int, val size: Int, val pts: Long, val flags: Int)
 +  private data class Picture(val handle: Long, val pts: Long)
-+  private val worker = HandlerThread("ShieldHDR:VP9", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
-+  private val output = HandlerThread("ShieldHDR:Present", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
++  // The tile workers inherit this priority only for the lifetime of the
++  // HDR codec. Keep the display thread ahead when a large reference arrives.
++  private val worker = HandlerThread("ShieldHDR:VP9",
++    Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
++  private val output = HandlerThread("ShieldHDR:Present", Process.THREAD_PRIORITY_VIDEO).apply { start() }
 +  private val decoder = Handler(worker.looper)
 +  private val display = Handler(output.looper)
 +  private val closed = AtomicBoolean()
 +  private val commands = AtomicInteger()
++  private val queuedReleases = AtomicInteger()
++  private val releases = DirectStream.Releases(fps)
++  private var startup: DirectStream.Startup? = DirectStream.Startup() // display thread only
++  private var lastDraw = 0L // display thread only
++  private var superseded = 0
 +  // The decoder owns packet state, codec state and the inFlight count.
 +  // Count every image through display retirement, including staged draws.
 +  // Only the display thread touches pending, the swapchain and staged.
 +  private val packets = ArrayDeque<Packet>()
 +  private val pending = LinkedHashMap<Int, Picture>()
 +  private var staged: Picture? = null
++  private var ahead = true
 +  private var announced = false
++  // A matching generation and serial prove every earlier OUTPUT transaction
++  // has completed. A seek or a new decoder must pass through preroll again.
++  @Volatile private var nextOutput = -1L
++  private fun outputKey(gen: Int, id: Int): Long =
++    (gen.toLong() shl 32) or (id.toLong() and 0xffffffffL)
++  private var pictureReported = false
 +  private var prerollTimeout: Runnable? = null
 +
 +  private val busy = BooleanArray(DirectStream.SLOTS)
@@ -1243,6 +1421,11 @@ index 0000000..95808bb
 +  private val handle = LongArray(1)
 +  private var serial = 0
 +  private var inFlight = 0
++  private var pumpPending = false
++  private val pumpTask = Runnable {
++    pumpPending = false
++    guarded { pump() }
++  }
 +  private val outputLock = Any()
 +  @Volatile private var ctx = 0L
 +  private var size: DirectStream.Size? = null
@@ -1253,6 +1436,9 @@ index 0000000..95808bb
 +  @Volatile private var generation = 0
 +  private var first = 0L
 +  private var decoded = 0
++  // Cobalt can discard a whole interval between a keyframe and a seek.
++  // Count releases before the first successful presentation separately.
++  private var beforeFirst = 0
 +  private var discarded = 0
 +  private var shown = 0
 +  private var missed = 0
@@ -1282,11 +1468,20 @@ index 0000000..95808bb
 +      // Never queue a display deadline behind the next eight VP9 packets.
 +      // The display worker atomically claims the picture or loses it to a
 +      // flush. Binder threads never wait on either the decoder or the GPU.
-+      display.post {
++      queuedReleases.incrementAndGet()
++      val ticket = releases.add(gen, index, deadline)
++      val posted = display.post {
++        releases.take(ticket)
++        queuedReleases.decrementAndGet()
 +        commands.decrementAndGet()
-+        release(gen, index, deadline)
++        release(gen, index, deadline, ticket)
 +      }
-+      return true
++      if (!posted) {
++        releases.take(ticket)
++        queuedReleases.decrementAndGet()
++        commands.decrementAndGet()
++      }
++      return posted
 +    }
 +    decoder.post {
 +      commands.decrementAndGet()
@@ -1301,7 +1496,7 @@ index 0000000..95808bb
 +            require(!busy[packet.index] && !eos)
 +            busy[packet.index] = true
 +            packets.addLast(packet)
-+            pump()
++            requestPump()
 +          }
 +        }
 +      }
@@ -1344,6 +1539,9 @@ index 0000000..95808bb
 +    discarded = 0
 +    shown = 0
 +    missed = 0
++    beforeFirst = 0
++    superseded = 0
++    releases.reset()
 +    for (i in busy.indices) event(1) { writeInt(i) }
 +  }
 +
@@ -1356,6 +1554,7 @@ index 0000000..95808bb
 +  private fun configure(newSize: DirectStream.Size) {
 +    if (size != newSize) {
 +      check(inFlight == 0)
++      nextOutput = -1L
 +      closeContext()
 +      ctx = TegraVp9.openDecoder(newSize.width, newSize.height)
 +      check(ctx != 0L) { "Direct VP9 initialization failed" }
@@ -1366,9 +1565,14 @@ index 0000000..95808bb
 +      val current = ctx
 +      val gen = generation
 +      display.post {
-+        synchronized(outputLock) {
-+          if (ctx == current && generation == gen && !closed.get())
-+            TegraVp9.nOpenOutput(current, surface, fps, metadata)
++        guarded {
++          synchronized(outputLock) {
++            if (ctx == current && generation == gen && !closed.get()) {
++              check(TegraVp9.nOpenOutput(current, surface, fps, metadata) == 1) {
++                "HDR output setup failed"
++              }
++            }
++          }
 +        }
 +      }
 +    }
@@ -1378,7 +1582,7 @@ index 0000000..95808bb
 +  }
 +
 +  // The first output can end Cobalt's preroll after its 250 ms timeout.
-+  // While the player is waiting, preserve the eight-picture preroll even
++  // While the player is waiting, preserve the initial picture reserve even
 +  // if initial program preparation already took longer. Short clips,
 +  // transitions, paused input and EOS need a separate bounded release.
 +  private fun announce(gen: Int) {
@@ -1388,8 +1592,13 @@ index 0000000..95808bb
 +    announced = true
 +    for ((id, p) in pending) {
 +      if (gen != generation || closed.get()) break
-+      event(3, gen) { writeInt(id); writeLong(p.pts); writeInt(if (p.handle == 0L) EOS else 0) }
++      publish(gen, id, p, if (p.handle == 0L) EOS else 0)
 +    }
++  }
++
++  private fun publish(gen: Int, id: Int, p: Picture, flags: Int) {
++    event(3, gen) { writeInt(id); writeLong(p.pts); writeInt(flags) }
++    nextOutput = outputKey(gen, id + 1)
 +  }
 +
 +  private fun emit(frame: Long, time: Long, flags: Int) {
@@ -1397,32 +1606,75 @@ index 0000000..95808bb
 +    val gen = generation
 +    inFlight++
 +    // Cobalt can start its clock as soon as the first output arrives.
-+    // Advertise each picture from the display FIFO after the initial
-+    // swapchain and staged draw. Keep filling the decoder during setup.
-+    if (frame != 0L) decoded++
-+    display.post {
-+      pending[id] = Picture(frame, time)
++    // Keep initial notifications on the display FIFO until the
++    // swapchain and first staged draw are ready.
++    if (frame != 0L) {
++      decoded++
++      releases.picture(time)
++    }
++    // Allow the same reserve for 4K-wide and portrait crops at high rates.
++    val uhd = size?.let { it.width * it.height >= 3840 * 1440 } == true
++    val target = if (releases.interval > 0L && uhd) maxPictures else DirectStream.PICTURES
++    val picture = Picture(frame, time)
++    // Queue ownership first. Even an immediate release from Cobalt must
++    // land behind registration on the same Handler. The initial batch,
++    // format changes, EOS and any unpublished predecessor use the FIFO.
++    val immediate = frame != 0L && nextOutput == outputKey(gen, id)
++    val posted = display.post {
++      pending[id] = picture
 +      guarded {
-+        stageNext(gen)
 +        if (gen == generation && !closed.get()) {
-+          when {
-+            announced -> event(3, gen) { writeInt(id); writeLong(time); writeInt(flags) }
-+            frame == 0L || pending.size >= DirectStream.PICTURES -> announce(gen)
-+            prerollTimeout == null -> {
-+              val task = Runnable { guarded { announce(gen) } }
-+              prerollTimeout = task
-+              check(display.postDelayed(task, 260L))
++          if (announced) {
++            // A compositor image can take a refresh to acquire. Give Cobalt
++            // the timestamp first. Its eventual release stays on this FIFO.
++            if (!immediate) publish(gen, id, picture, flags)
++            stageNext(gen)
++          } else {
++            if (uhd && frame != 0L) startup?.sample(picture.pts) else startup = null
++            // A slow surface open may outlive the original request. Only a
++            // decoded UHD picture in the live generation may queue PQ black.
++            // A seek or adaptive change keeps the last visible picture.
++            if (startup != null && pending.size == 1) {
++              check(TegraVp9.nPrimeOutput(picture.handle) == 1) { "HDR output priming failed" }
++            }
++            stageNext(gen)
++            when {
++              frame == 0L || pending.size >= target -> announce(gen)
++              prerollTimeout == null -> {
++                val task = Runnable { guarded { announce(gen) } }
++                prerollTimeout = task
++                // The normal path starts immediately when the reserve fills.
++                // For eight-frame clients and slow sources retain the short
++                // guard. A UHD60 startup can include an expensive hidden frame.
++                check(display.postDelayed(task, if (target > DirectStream.PICTURES) 390L else 260L))
++              }
 +            }
 +          }
 +        }
 +      }
 +    }
++    if (!posted) {
++      if (frame != 0L) TegraVp9.nReleaseHeld(frame)
++      inFlight--
++      error("HDR display worker stopped")
++    }
++    if (immediate && !closed.get()) publish(gen, id, picture, flags)
 +  }
 +
-+  // Never wait for a free output inside a Binder call. Releasing a picture
-+  // wakes this pump. A flush or death notification can always make progress.
++  // Run after already queued releases and input arrivals. Decoding all
++  // eight slots inline can leave retired pictures charged against the
++  // budget for an entire input ring. Only the decoder thread posts this.
++  private fun requestPump() {
++    if (pumpPending || !running || closed.get() || eos || inFlight >= maxPictures) return
++    pumpPending = true
++    check(decoder.post(pumpTask))
++  }
++
++  // Drain the outputs of one compressed packet, then yield to the FIFO.
++  // When full, the next retirement will wake us without a busy loop.
 +  private fun pump() {
-+    while (!closed.get() && running && !eos && inFlight < DirectStream.PICTURES) {
++    var submitted = false
++    while (!closed.get() && running && !eos && inFlight < maxPictures) {
 +      if (ctx != 0L && !needsKey) {
 +        when (TegraVp9.nReceiveHeld(ctx, meta, pts, handle)) {
 +          NativeDecoder.OK -> {
@@ -1444,6 +1696,10 @@ index 0000000..95808bb
 +        }
 +      }
 +      val packet = packets.peekFirst() ?: return
++      if (submitted) {
++        requestPump()
++        return
++      }
 +      if (packet.flags and EOS != 0) {
 +        require(packet.size == 0)
 +        draining = true
@@ -1471,13 +1727,17 @@ index 0000000..95808bb
 +      // The native call takes its own padded reference before returning.
 +      check(result == NativeDecoder.OK) { TegraVp9.nLastError(ctx) }
 +      consume(packet)
++      submitted = true
 +    }
 +  }
 +
 +  // Draw one frame into an acquired buffer ahead of Cobalt's deadline.
 +  // Only a subsequent matching release can queue that buffer for display.
 +  private fun stageNext(gen: Int) {
-+    if (staged != null || gen != generation || closed.get()) return
++    if (!ahead || staged != null || gen != generation || closed.get()) return
++    // A release already waiting on this FIFO owns the next draw or skip.
++    // Avoid claiming its image while Cobalt is catching up in a batch.
++    if (queuedReleases.get() != 0) return
 +    val picture = pending.values.firstOrNull() ?: return
 +    if (picture.handle != 0L && TegraVp9.nStage(picture.handle, surface, fps, metadata) == 1)
 +      staged = picture
@@ -1490,29 +1750,47 @@ index 0000000..95808bb
 +  }
 +
 +  // Runs on the display thread, including notifications to Cobalt.
-+  private fun release(gen: Int, index: Int, deadline: Long) {
++  private fun release(gen: Int, index: Int, deadline: Long, ticket: DirectStream.Releases.Ticket?) {
 +    if (gen != generation || closed.get()) return
 +    val picture = pending.remove(index) ?: return
-+    val draw = picture.handle != 0L && deadline >= 0
++    val stale = staged == null && queuedReleases.get() > 0 &&
++      releases.superseded(ticket, System.nanoTime(), lastDraw)
++    val draw = picture.handle != 0L && deadline >= 0 && !stale
++    // During seek preroll or catch-up Cobalt discards pictures in batches.
++    // A speculative draw for a discarded frame forces a GPU fence wait and
++    // delays the next output. Resume staging only when the clock has headroom.
++    if (!draw) ahead = false
++    else if (!ahead && deadline - System.nanoTime() >= 6_000_000L) ahead = true
 +    val result = try {
 +      val valid = draw && gen == generation && !closed.get()
++      val target = if (!valid) {
++        startup = null
++        -1L
++      } else startup?.let {
++        val adjusted = it.present(deadline, System.nanoTime(), releases.interval)
++        if (it.done) startup = null
++        adjusted
++      } ?: deadline
 +      when {
-+        staged === picture -> finishStaged(if (valid) deadline else -1L)
++        staged === picture -> finishStaged(target)
 +        !valid -> -1
 +        else -> {
 +          // A caller may release pictures out of order after a skip. Never
 +          // submit a different picture in place of the requested index.
 +          if (staged != null) check(finishStaged(-1) == 1)
-+          TegraVp9.nPresentAt(picture.handle, surface, fps, metadata, deadline)
++          TegraVp9.nPresentAt(picture.handle, surface, fps, metadata, target)
 +        }
 +      }
 +    } catch (_: Exception) { 0 } finally {
 +      if (picture.handle != 0L) TegraVp9.nReleaseHeld(picture.handle)
 +    }
 +    val now = System.nanoTime()
-+    if (frameEvents && draw && result > 0 && gen == generation && !closed.get()) {
++    if (draw && result > 0) lastDraw = now
++    if (frameEvents && (!firstPictureOnly || !pictureReported) &&
++        draw && result > 0 && gen == generation && !closed.get()) {
 +      try {
 +        event(5, gen) { writeLong(picture.pts); writeLong(now) }
++        pictureReported = true
 +      } catch (_: Exception) {
 +        binderDied()
 +        return
@@ -1523,20 +1801,28 @@ index 0000000..95808bb
 +      guarded {
 +        if (gen == generation && running && picture.handle != 0L) {
 +          check(result != 0) { "HDR output surface unavailable" }
-+          if (!draw) discarded++ else if (result > 0) shown++ else missed++
-+          if (draw && (shown == 1 || (shown + missed) % 120 == 0)) {
++          if (stale) superseded++
++          when {
++            !draw && shown == 0 -> beforeFirst++
++            !draw -> discarded++
++            result > 0 -> shown++
++            else -> missed++
++          }
++          if (draw && (shown == 1 || (shown + missed) % 600 == 0)) {
 +            val lead = if (deadline > 0) (deadline - now) / 1000000 else 0
 +            Log.i(TAG, "Cobalt direct ${size?.height}p decoded=$decoded shown=$shown skipped=$discarded " +
-+              "missed=$missed elapsed=${SystemClock.elapsedRealtime()-first}ms lead=${lead}ms")
++              "missed=$missed elapsed=${SystemClock.elapsedRealtime()-first}ms lead=${lead}ms " +
++              "beforeFirst=$beforeFirst superseded=$superseded cadence=${releases.interval}")
 +          }
 +        }
-+        pump()
++        requestPump()
 +      }
 +    }
 +    if (result != 0) stageNext(gen)
 +  }
 +
 +  private fun flush() {
++    nextOutput = -1L
 +    generation++
 +    running = false
 +    packets.clear()
@@ -1550,12 +1836,16 @@ index 0000000..95808bb
 +      prerollTimeout?.let { display.removeCallbacks(it) }
 +      prerollTimeout = null
 +      announced = false
++      startup = null
++      lastDraw = 0L
++      pictureReported = false
++      ahead = true
 +      pending.clear()
 +      if (!closed.get()) decoder.post {
 +        inFlight -= unused
 +        guarded {
 +          check(ok) { "Could not retire staged picture" }
-+          pump()
++          requestPump()
 +        }
 +      }
 +    }
@@ -1574,9 +1864,13 @@ index 0000000..95808bb
 +    closeContext()
 +    SharedMemory.unmap(input)
 +    // This final message runs after the last picture's handle is released.
-+    display.post { surface.release(); output.quitSafely() }
++    display.post {
++      surface.release()
++      if (notifyDetached) runCatching { event(6, 0) {} }
++      output.quitSafely()
++    }
 +    worker.quitSafely()
-+    Log.i(TAG, "Cobalt direct closed after $shown PQ frames")
++    Log.i(TAG, "Cobalt direct closed after $shown PQ frames skipped=$discarded missed=$missed beforeFirst=$beforeFirst superseded=$superseded cadence=${releases.interval}")
 +  }
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/FastPresenter.kt b/app/src/main/java/app/hdrtube/decoder/FastPresenter.kt
@@ -1603,17 +1897,19 @@ index 0000000..2144cda
 +  @JvmStatic external fun nHwDestroy(presenter: Long)
 +}
 diff --git a/app/src/main/java/app/hdrtube/decoder/HdrFrame.kt b/app/src/main/java/app/hdrtube/decoder/HdrFrame.kt
-index bf74ef7..43027a3 100644
+index bf74ef7..08d2c3c 100644
 --- a/app/src/main/java/app/hdrtube/decoder/HdrFrame.kt
 +++ b/app/src/main/java/app/hdrtube/decoder/HdrFrame.kt
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,8 @@
  package app.hdrtube.decoder
 
 +import android.view.Surface
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
  import androidx.media3.decoder.DecoderOutputBuffer
  import androidx.media3.decoder.VideoDecoderOutputBuffer
 
-@@ -15,6 +16,13 @@ data class HdrStaticInfo(
+@@ -15,7 +18,34 @@ data class HdrStaticInfo(
    val maxLuminance: Float, val minLuminance: Float,
    val maxCll: Float, val maxFall: Float,
  ) {
@@ -1625,9 +1921,30 @@ index bf74ef7..43027a3 100644
 +  }
 +
    companion object {
++    /** Parses Media3's CTA-861.3 "Type 1" static info block. */
++    fun parse(data: ByteArray, allowDefault: Boolean = true): HdrStaticInfo? {
++      if (data.size < 25 || data[0].toInt() != 0) return null
++      val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
++      b.position(1)
++      val v = IntArray(12) { b.short.toInt() and 0xFFFF }
++      if (v[8] == 0) {
++        if (!allowDefault || (v[10] == 0 && v[11] == 0)) return null
++        return HdrStaticInfo.DEFAULT.copy(maxCll = v[10].toFloat(), maxFall = v[11].toFloat())
++      }
++      val c = { i: Int -> v[i] / 50000f }
++      return HdrStaticInfo(
++        c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7),
++        maxLuminance = v[8].toFloat(),
++        minLuminance = if (allowDefault) maxOf(v[9].toFloat(), 0.0001f) else v[9].toFloat(),
++        maxCll = v[10].toFloat(),
++        maxFall = v[11].toFloat(),
++      )
++    }
++
      /** Typical mastering display for YouTube HDR uploads: P3-D65, 1000 nits. */
      val DEFAULT = HdrStaticInfo(
-@@ -42,9 +50,38 @@ class HdrFrame(owner: DecoderOutputBuffer.Owner<VideoDecoderOutputBuffer>) :
+       0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f,
+@@ -42,9 +72,38 @@ class HdrFrame(owner: DecoderOutputBuffer.Owner<VideoDecoderOutputBuffer>) :
     * from there. 0 when the frame carries no picture (e.g. end of stream).
     */
    @Volatile var nativePicture: Long = 0L
@@ -1667,7 +1984,7 @@ index bf74ef7..43027a3 100644
      val h = nativePicture
      if (h != 0L) {
        nativePicture = 0L
-@@ -55,7 +92,7 @@ class HdrFrame(owner: DecoderOutputBuffer.Owner<VideoDecoderOutputBuffer>) :
+@@ -55,7 +114,7 @@ class HdrFrame(owner: DecoderOutputBuffer.Owner<VideoDecoderOutputBuffer>) :
    /** Copies the picture into yuvPlanes (tests and diagnostics only). */
    fun copyToYuvPlanes(): Boolean {
      val h = nativePicture
@@ -1677,10 +1994,19 @@ index bf74ef7..43027a3 100644
      val uvStride = (((width + 1) / 2) * 2 + 63) and 63.inv()
      if (!initForYuvFrame(width, height, yStride, uvStride, COLORSPACE_BT2020)) return false
 diff --git a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
-index 936aa70..5c9cc08 100644
+index 936aa70..90960e4 100644
 --- a/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
 +++ b/app/src/main/java/app/hdrtube/decoder/HdrVideoRenderer.kt
-@@ -28,7 +28,30 @@ class HdrVideoRenderer(
+@@ -11,8 +11,6 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
+ import androidx.media3.exoplayer.RendererCapabilities
+ import androidx.media3.exoplayer.video.DecoderVideoRenderer
+ import androidx.media3.exoplayer.video.VideoRendererEventListener
+-import java.nio.ByteBuffer
+-import java.nio.ByteOrder
+
+ /**
+  * Video renderer that decodes VP9 (incl. Profile 2) and AV1 (incl. 10-bit) in
+@@ -28,7 +26,30 @@ class HdrVideoRenderer(
    eventListener,
    /* maxDroppedFramesToNotify= */ 50,
  ) {
@@ -1712,7 +2038,7 @@ index 936aa70..5c9cc08 100644
 
    /** Frames decoded by the current decoder (for the stats overlay). */
    val decodedFrames: Long get() = decoder?.decodedFrames ?: 0
-@@ -52,7 +75,38 @@ class HdrVideoRenderer(
+@@ -52,7 +73,38 @@ class HdrVideoRenderer(
    // smooth; frames are only dropped once well behind.
    override fun shouldDropOutputBuffer(earlyUs: Long, elapsedRealtimeUs: Long): Boolean {
      lastEarlyUs = earlyUs
@@ -1752,7 +2078,7 @@ index 936aa70..5c9cc08 100644
    }
 
    // Start-up cushion. Playback normally starts as soon as one frame is ready,
-@@ -68,7 +122,7 @@ class HdrVideoRenderer(
+@@ -68,7 +120,7 @@ class HdrVideoRenderer(
      val d = decoder ?: return true
      val now = android.os.SystemClock.elapsedRealtime()
      if (cushionStartMs == 0L) cushionStartMs = now
@@ -1761,7 +2087,7 @@ index 936aa70..5c9cc08 100644
        cushionReady = true
      }
      return cushionReady
-@@ -78,6 +132,7 @@ class HdrVideoRenderer(
+@@ -78,6 +130,7 @@ class HdrVideoRenderer(
      super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame)
      cushionReady = false
      cushionStartMs = 0L
@@ -1769,7 +2095,7 @@ index 936aa70..5c9cc08 100644
    }
 
    override fun supportsFormat(format: Format): Int {
-@@ -103,7 +158,16 @@ class HdrVideoRenderer(
+@@ -103,7 +156,16 @@ class HdrVideoRenderer(
      val inputSize = if (format.maxInputSize != Format.NO_VALUE) format.maxInputSize else 2 * 1024 * 1024
      cushionReady = false
      cushionStartMs = 0L
@@ -1787,7 +2113,7 @@ index 936aa70..5c9cc08 100644
        it.outputMode = outputModeForDecoder
        decoder = it
      }
-@@ -111,6 +175,17 @@ class HdrVideoRenderer(
+@@ -111,6 +173,17 @@ class HdrVideoRenderer(
 
    private var outputModeForDecoder = C.VIDEO_OUTPUT_MODE_NONE
 
@@ -1805,7 +2131,7 @@ index 936aa70..5c9cc08 100644
    override fun setDecoderOutputMode(outputMode: Int) {
      outputModeForDecoder = outputMode
      decoder?.outputMode = outputMode
-@@ -126,10 +201,11 @@ class HdrVideoRenderer(
+@@ -126,10 +199,11 @@ class HdrVideoRenderer(
      oldFormat: Format,
      newFormat: Format,
    ): DecoderReuseEvaluation {
@@ -1819,31 +2145,32 @@ index 936aa70..5c9cc08 100644
      return DecoderReuseEvaluation(
        decoderName, oldFormat, newFormat,
        DecoderReuseEvaluation.REUSE_RESULT_YES_WITHOUT_RECONFIGURATION, 0,
-@@ -160,17 +236,20 @@ class HdrVideoRenderer(
+@@ -159,22 +233,8 @@ class HdrVideoRenderer(
+       return ColorHints(transfer, bt2020, fullRange, hdrInfo)
      }
 
-     /** Parses Media3's CTA-861.3 "Type 1" static info block. */
+-    /** Parses Media3's CTA-861.3 "Type 1" static info block. */
 -    fun parseHdrStaticInfo(data: ByteArray): HdrStaticInfo? {
-+    fun parseHdrStaticInfo(data: ByteArray, allowDefault: Boolean = true): HdrStaticInfo? {
-       if (data.size < 25 || data[0].toInt() != 0) return null
-       val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-       b.position(1)
-       val v = IntArray(12) { b.short.toInt() and 0xFFFF }
+-      if (data.size < 25 || data[0].toInt() != 0) return null
+-      val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+-      b.position(1)
+-      val v = IntArray(12) { b.short.toInt() and 0xFFFF }
 -      if (v[8] == 0) return null
-+      if (v[8] == 0) {
-+        if (!allowDefault || (v[10] == 0 && v[11] == 0)) return null
-+        return HdrStaticInfo.DEFAULT.copy(maxCll = v[10].toFloat(), maxFall = v[11].toFloat())
-+      }
-       val c = { i: Int -> v[i] / 50000f }
-       return HdrStaticInfo(
-         c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7),
-         maxLuminance = v[8].toFloat(),
+-      val c = { i: Int -> v[i] / 50000f }
+-      return HdrStaticInfo(
+-        c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7),
+-        maxLuminance = v[8].toFloat(),
 -        minLuminance = maxOf(v[9].toFloat(), 0.0001f),
-+        minLuminance = if (allowDefault) maxOf(v[9].toFloat(), 0.0001f) else v[9].toFloat(),
-         maxCll = v[10].toFloat(),
-         maxFall = v[11].toFloat(),
-       )
-@@ -211,6 +290,19 @@ data class CodecString(val bitDepth: Int, val transfer: Transfer?, val bt2020: B
+-        maxCll = v[10].toFloat(),
+-        maxFall = v[11].toFloat(),
+-      )
+-    }
++    fun parseHdrStaticInfo(data: ByteArray, allowDefault: Boolean = true) =
++      HdrStaticInfo.parse(data, allowDefault)
+   }
+ }
+
+@@ -211,6 +271,19 @@ data class CodecString(val bitDepth: Int, val transfer: Transfer?, val bt2020: B
    }
  }
 
@@ -2231,10 +2558,10 @@ index 75304a0..77ed653 100644
  }
 diff --git a/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
 new file mode 100644
-index 0000000..93f56da
+index 0000000..a63c370
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/decoder/TegraVp9.kt
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,185 @@
 +package app.hdrtube.decoder
 +
 +import android.content.Context
@@ -2414,6 +2741,7 @@ index 0000000..93f56da
 +  @JvmStatic external fun nClose(ctx: Long)
 +  @JvmStatic external fun nReleaseHeld(handle: Long)
 +  @JvmStatic external fun nOpenOutput(ctx: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int
++  @JvmStatic external fun nPrimeOutput(handle: Long): Int
 +  @JvmStatic external fun nStage(handle: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int
 +  @JvmStatic external fun nFinish(handle: Long, deadlineNs: Long): Int
 +  @JvmStatic external fun nPresentAt(handle: Long, surface: Surface, fps: Float, metadata: FloatArray?, deadlineNs: Long): Int
@@ -3784,6 +4112,411 @@ index 0000000..056e93a
 +    player.release()
 +  }
 +}
+diff --git a/app/src/main/java/app/hdrtube/yt/DirectFormats.kt b/app/src/main/java/app/hdrtube/yt/DirectFormats.kt
+new file mode 100644
+index 0000000..3fb71f4
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/DirectFormats.kt
+@@ -0,0 +1,109 @@
++package app.hdrtube.yt
++
++import app.hdrtube.decoder.DirectStream
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonWriter
++import org.schabi.newpipe.extractor.NewPipe
++import org.schabi.newpipe.extractor.localization.ContentCountry
++import org.schabi.newpipe.extractor.localization.Localization
++import org.schabi.newpipe.extractor.services.youtube.YoutubeStreamHelper
++
++/** Only format descriptors cross into Cobalt. It owns all audio and video requests. */
++internal object DirectFormats {
++  private val videoId = Regex("[A-Za-z0-9_-]{11}")
++  private const val MIME = "video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\""
++  private val color = mapOf(
++    "primaries" to "COLOR_PRIMARIES_BT2020",
++    "transferCharacteristics" to "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084",
++    "matrixCoefficients" to "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL",
++  )
++  // The itag identifies YouTube's quality tier, not its coded dimensions.
++  // For example, a native 3840x2026 upload can be labeled hd2160.
++  internal val lines = listOf(144, 240, 360, 480, 720, 1080, 1440, 2160)
++  internal val qualities = listOf("tiny", "small", "medium", "large", "hd720", "hd1080", "hd1440", "hd2160")
++
++  fun response(id: String, nonce: String): JsonObject? {
++    if (!videoId.matches(id)) return null
++    return YoutubeStreamHelper.getVisionOsPlayerResponse(
++      NewPipe.getPreferredContentCountry() ?: ContentCountry.DEFAULT,
++      NewPipe.getPreferredLocalization() ?: Localization.DEFAULT,
++      id, nonce)
++  }
++
++  // Recordings and Shorts share the same source and quality checks.
++  @Suppress("UNUSED_PARAMETER")
++  internal fun select(id: String, response: JsonObject, short: Boolean = false): String? {
++    if (!videoId.matches(id)) return null
++    when (response.getObject("playabilityStatus")?.getString("status")) {
++      "OK" -> Unit
++      "LOGIN_REQUIRED" -> throw PlaybackException("Sign in required", loginRequired = true)
++      else -> return null
++    }
++    val details = response.getObject("videoDetails") ?: return null
++    val data = response.getObject("streamingData") ?: return null
++    if (details.getString("videoId") != id || details.getBoolean("isLive") ||
++      details.getBoolean("isUpcoming") || details.getBoolean("isPostLiveDvr") ||
++      hasDrm(response) || hasDrm(data)) return null
++    val formats = data.getArray("adaptiveFormats") ?: return null
++    if (formats.size !in 1..512) return null
++    val rows = sortedMapOf<Int, Map<String, Any>>(reverseOrder())
++    var highest = 0
++    for (item in formats) {
++      val track = item as? JsonObject ?: return null
++      if (hasDrm(track)) return null
++      val itag = track.integer("itag") ?: continue
++      if (itag !in 330..337) continue
++      highest = maxOf(highest, itag)
++      val row = descriptor(track, itag) ?: continue
++      if (rows.put(itag, row) != null) return null
++    }
++    // A recording may end at 1440p or 1080p. Keep the highest original
++    // VP9 HDR tier. Invalid metadata on a higher upload must never turn
++    // into a silent quality downgrade.
++    if (rows.isEmpty() || highest !in rows) return null
++    return JsonWriter.string(rows.values.toList()).takeIf { it.length <= 8192 }
++  }
++
++  private fun hasDrm(o: JsonObject) =
++    o.has("licenseInfos") || o.has("drmFamilies") || o.has("drmTrackType") ||
++      o.has("drmParams") || o.has("encryptionScheme") || o.getBoolean("isEncrypted")
++
++  // Preserve byte offsets as decimal strings, even beyond the 32-bit range.
++  private fun JsonObject.decimal(key: String): Long? = getString(key)
++    ?.takeIf { it.length in 1..18 && it.all { digit -> digit in '0'..'9' } }?.toLongOrNull()
++  private fun JsonObject.integer(key: String): Int? = getNumber(key)?.toString()?.toIntOrNull()
++  private fun range(start: Long, end: Long) = mapOf("start" to start.toString(), "end" to end.toString())
++
++  private fun descriptor(t: JsonObject, itag: Int): Map<String, Any>? {
++    val tier = itag - 330
++    val mime = t.getString("mimeType")
++    if (mime != "video/webm; codecs=\"vp9.2\"" && mime != MIME) return null
++    if (t.getObject("colorInfo") != color || t.has("colorRange") || t.has("fullRange") ||
++      t.has("bitDepth") && t.integer("bitDepth") != 10 || t.has("targetDurationSec") ||
++      t.getString("projectionType") != "RECTANGULAR" || t.getString("quality") != qualities[tier]) return null
++    val width = t.integer("width") ?: return null
++    val height = t.integer("height") ?: return null
++    if (!DirectStream.supportsSize(width, height)) return null
++    val fps = t.integer("fps")?.takeIf { it in 1..60 } ?: return null
++    val bitrate = t.integer("bitrate")?.takeIf { it in 1..42_000_000 } ?: return null
++    val average = t.integer("averageBitrate")?.takeIf { it in 1..42_000_000 } ?: return null
++    val length = t.decimal("contentLength") ?: return null
++    val duration = t.decimal("approxDurationMs")?.takeIf { it > 0 } ?: return null
++    val modified = t.decimal("lastModified")?.takeIf { it > 0 } ?: return null
++    val init = t.getObject("initRange") ?: return null
++    val index = t.getObject("indexRange") ?: return null
++    val initEnd = init.decimal("end") ?: return null
++    val indexEnd = index.decimal("end") ?: return null
++    if (init.decimal("start") != 0L || initEnd < 1 || index.decimal("start") != initEnd + 1 ||
++      indexEnd <= initEnd || indexEnd >= length - 1) return null
++    val rate = if (fps > 30) fps.toString() else ""
++    return mapOf(
++      "itag" to itag, "mimeType" to MIME, "bitrate" to bitrate, "averageBitrate" to average,
++      "width" to width, "height" to height, "fps" to fps, "quality" to qualities[tier],
++      "qualityLabel" to "${lines[tier]}p$rate HDR", "projectionType" to "RECTANGULAR",
++      "colorInfo" to color, "initRange" to range(0, initEnd), "indexRange" to range(initEnd + 1, indexEnd),
++      "lastModified" to modified.toString(), "contentLength" to length.toString(),
++      "approxDurationMs" to duration.toString(),
++    )
++  }
++}
+diff --git a/app/src/main/java/app/hdrtube/yt/DirectLive.kt b/app/src/main/java/app/hdrtube/yt/DirectLive.kt
+new file mode 100644
+index 0000000..9579ee1
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/DirectLive.kt
+@@ -0,0 +1,132 @@
++package app.hdrtube.yt
++
++import app.hdrtube.decoder.DirectStream
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonWriter
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++
++/** Select a clear, numbered pair. Cobalt owns the live edge and all segment requests. */
++internal object DirectLive {
++  private val videoId = Regex("[A-Za-z0-9_-]{11}")
++  private val color = mapOf(
++    "primaries" to "COLOR_PRIMARIES_BT2020",
++    "transferCharacteristics" to "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084",
++    "matrixCoefficients" to "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL",
++  )
++  private val protectedKeys = setOf("licenseInfos", "drmFamilies", "drmTrackType", "drmParams", "encryptionScheme")
++  private val indexedOrCiphered = setOf("indexRange", "initRange", "contentLength", "cipher", "signatureCipher")
++  private val fields = setOf("itag", "url", "mimeType", "bitrate", "targetDurationSec", "maxDvrDurationSec", "lastModified")
++  private val picture = fields + setOf("width", "height", "fps", "quality", "qualityLabel", "projectionType", "colorInfo")
++  private val sound = fields + setOf("audioSampleRate", "audioChannels", "audioQuality")
++
++  private fun JsonObject.number(name: String) = (get(name) as? Number)?.toString()?.toIntOrNull() ?: -1
++  private fun JsonObject.flag(name: String) = has(name) && get(name) != false
++  private fun hasDrm(row: JsonObject) = row.keys.any { it in protectedKeys } || row.flag("isEncrypted")
++
++  fun select(id: String, response: JsonObject): String? {
++    if (!videoId.matches(id)) return null
++    when (response.getObject("playabilityStatus")?.getString("status")) {
++      "OK" -> Unit
++      "LOGIN_REQUIRED" -> throw PlaybackException("Sign in required", loginRequired = true)
++      else -> return null
++    }
++    val details = response.getObject("videoDetails") ?: return null
++    val latency = details.getString("latencyClass").orEmpty()
++    if (latency.endsWith("_LATENCY_LOW") || latency.endsWith("_LATENCY_ULTRA_LOW")) return null
++    if (details["videoId"] != id || details["isLive"] != true || details["isLiveContent"] != true ||
++      details.flag("isUpcoming") || details.flag("isPostLiveDvr") || details.flag("isLowLatencyLiveStream")) return null
++    val config = response.getObject("playerConfig")
++    val live = config?.getObject("livePlayerConfig")
++    if (config?.getObject("daiConfig")?.flag("enableDai") == true ||
++      live?.flag("hasSubfragmentedWebm") == true || live?.flag("hasSubfragmentedFmp4") == true ||
++      live?.flag("defraggedFromSubfragments") == true || live?.get("isLiveHeadPlayable") == false) return null
++    val data = response.getObject("streamingData") ?: return null
++    if (hasDrm(response) || hasDrm(data)) return null
++    val formats = data.getArray("adaptiveFormats") ?: return null
++    if (formats.size !in 2..512) return null
++    val rows = formats.map { it as? JsonObject ?: return null }
++    if (rows.any { hasDrm(it) }) return null
++
++    // Pick the highest advertised HDR tier before validating its dimensions
++    // and address. An invalid top row must not silently select a lower one.
++    val hdr = rows.filter { it.number("itag") in 330..337 }
++    val tag = hdr.maxOfOrNull { it.number("itag") } ?: return null
++    val video = hdr.singleOrNull { it.number("itag") == tag } ?: return null
++    if (!validVideo(video) || !numbered(video)) return null
++    // Preserve the live guard against replacing a higher original SDR track.
++    // Compare quality tiers first because aspect crops can differ by codec.
++    val pixels = video.number("width") * video.number("height")
++    if (rows.any {
++        val width = it.number("width")
++        val height = it.number("height")
++        val tier = DirectFormats.qualities.indexOf(it.getString("quality"))
++        it.getString("mimeType")?.startsWith("video/") == true && DirectStream.supportsSize(width, height) &&
++          (if (tier >= 0) tier > tag - 330 else width * height > pixels)
++      }) return null
++
++    val audio = rows.filter { it.getString("mimeType")?.startsWith("audio/") == true }
++    val labeled = audio.any { it.has("audioTrack") }
++    val matches = audio.filter { a ->
++      validAudio(a, labeled) && numbered(a) &&
++        a.number("targetDurationSec") == video.number("targetDurationSec") &&
++        a.number("maxDvrDurationSec") == video.number("maxDvrDurationSec")
++    }
++    val best = matches.maxOfOrNull { it.number("itag") } ?: return null
++    val selected = matches.singleOrNull { it.number("itag") == best } ?: return null
++    // Copy only checked original values. No generated manifest, clock,
++    // sequence number, byte ranges or URL changes.
++    return JsonWriter.string(listOf(video.filterKeys { it in picture }, selected.filterKeys { it in sound }))
++      .takeIf { it.length <= 24576 }
++  }
++
++  private fun numbered(row: JsonObject): Boolean {
++    if (row.keys.any { it in indexedOrCiphered } ||
++      row.has("type") && row["type"] != "FORMAT_STREAM_TYPE_UNKNOWN" ||
++      row.number("targetDurationSec") !in 1..30 || row.number("bitrate") !in 1..42_000_000 ||
++      row.has("maxDvrDurationSec") && row.number("maxDvrDurationSec") !in 1..Int.MAX_VALUE) return false
++    if (row.has("lastModified")) {
++      val modified = row["lastModified"] as? String ?: return false
++      if (modified.length !in 1..18 || !modified.all { it in '0'..'9' }) return false
++    }
++    val url = row["url"] as? String ?: return false
++    val tag = row.number("itag")
++    if (url.length > 8192 || !DirectSession.validMediaUrl(url, tag)) return false
++    val names = url.toHttpUrlOrNull()?.queryParameterNames ?: return false
++    return "sq" !in names
++  }
++
++  private fun validVideo(v: JsonObject): Boolean {
++    val tier = v.number("itag") - 330
++    val width = v.number("width")
++    val height = v.number("height")
++    val fps = v.number("fps")
++    val label = v["qualityLabel"]
++    val lines = DirectFormats.lines.getOrNull(tier) ?: return false
++    if (v.has("qualityLabel") && listOf(lines, minOf(width, height)).none { p ->
++        label in listOf("${p}p HDR", "${p}p${fps} HDR", "${p}p", "${p}p${fps}")
++      }) return false
++    return v["quality"] == DirectFormats.qualities[tier] &&
++      DirectStream.supportsSize(width, height) && fps in 1..60 &&
++      v["mimeType"] == "video/webm; codecs=\"vp9.2\"" && v["colorInfo"] == color &&
++      !v.has("colorRange") && !v.has("fullRange") && (!v.has("bitDepth") || v.number("bitDepth") == 10) &&
++      v["projectionType"] == "RECTANGULAR" && !v.has("stereoLayout") && !v.has("videoTrack")
++  }
++
++  private fun validAudio(a: JsonObject, labeled: Boolean): Boolean {
++    if (labeled) {
++      val track = a["audioTrack"] as? JsonObject ?: return false
++      if (track["audioIsDefault"] != true || track.flag("isAutoDubbed")) return false
++    }
++    val rate = a["audioSampleRate"] as? String ?: return false
++    if (a.has("audioQuality") && a["audioQuality"] !in listOf(
++        "AUDIO_QUALITY_LOW", "AUDIO_QUALITY_MEDIUM", "AUDIO_QUALITY_HIGH")) return false
++    if (a.flag("isDrc") || a.has("spatialAudioType") || a.number("audioChannels") !in 1..2 ||
++      rate.length !in 4..5 || !rate.all { it in '0'..'9' } ||
++      (rate.toIntOrNull() ?: -1) !in 8000..96000) return false
++    return when (a.number("itag")) {
++      251 -> a["mimeType"] == "audio/webm; codecs=\"opus\""
++      140 -> a["mimeType"] == "audio/mp4; codecs=\"mp4a.40.2\""
++      else -> false
++    }
++  }
++}
+diff --git a/app/src/main/java/app/hdrtube/yt/DirectSession.kt b/app/src/main/java/app/hdrtube/yt/DirectSession.kt
+new file mode 100644
+index 0000000..28e9041
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/DirectSession.kt
+@@ -0,0 +1,146 @@
++package app.hdrtube.yt
++
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonParser
++import com.grack.nanojson.JsonWriter
++import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
++import java.util.IdentityHashMap
++
++/** Offer only the selected clear media pair to the signed Cobalt app. No background playback. */
++internal object DirectSession {
++  internal fun validMediaUrl(url: String, itag: Int): Boolean {
++    val u = url.toHttpUrlOrNull() ?: return false
++    return url.length <= 8192 && u.isHttps && u.port == 443 && u.host.endsWith(".googlevideo.com") &&
++      u.encodedPath == "/videoplayback" && u.username.isEmpty() && u.password.isEmpty() &&
++      u.fragment == null && "range" !in u.queryParameterNames &&
++      u.queryParameterValues("itag") == listOf(itag.toString())
++  }
++
++  fun open(id: String, short: Boolean): String? {
++    val nonce = YoutubeParsingHelper.generateContentPlaybackNonce()
++    val result = DirectFormats.response(id, nonce) ?: return null
++    if (!short && result.getObject("videoDetails")?.getBoolean("isLive") == true)
++      return DirectLive.select(id, result)
++    val safe = DirectFormats.select(id, result, short) ?: return null
++    val length = result.getObject("videoDetails").getString("lengthSeconds")?.toLongOrNull() ?: return null
++    val rows = JsonParser.array().from(safe).take(1).map { it as JsonObject }
++    val tags = rows.map { it.getInt("itag") }.toSet()
++    // A language or DRC variant can share an itag. Keep the exact source
++    // beside each parsed object only for the duration of this handoff.
++    val originals = IdentityHashMap<AdaptiveFormat, JsonObject>()
++    val streams = result.getObject("streamingData").getArray("adaptiveFormats")
++      .asSequence().filterIsInstance<JsonObject>()
++      .filter { it.getInt("itag") in tags || it.getInt("itag") in listOf(251, 140) }
++      .filter { it.getString("url") != null && !it.has("signatureCipher") && !it.has("cipher") }
++      .mapNotNull { row ->
++        YouTube.parseFormat(id, row, nonce, length)?.also { originals[it] = row }
++      }
++      .toList()
++    val selected = pair(rows, streams) ?: return null
++    if (selected.tracks.any { (itag, f) -> !validMediaUrl(f.url, itag) }) return null
++    return selected.describe(originals) { selected.tracks.getValue(it).url }
++  }
++
++  /** Pair only rows already validated and ordered by DirectFormats.select. */
++  internal fun pair(rows: List<JsonObject>, streams: List<AdaptiveFormat>): Selection? {
++    val primary = rows.firstOrNull()?.getInt("itag") ?: return null
++    val indexed = streams.filter {
++      it.hasSegmentIndex && it.targetDurationSec == 0 && it.bitrate in 1..42_000_000 &&
++        it.initStart == 0L && it.initEnd > 0 && it.initEnd == it.indexStart - 1 &&
++        it.indexStart <= it.indexEnd && it.contentLength > 1 &&
++        it.indexEnd < it.contentLength - 1 && it.approxDurationMs > 0
++    }
++    val tags = rows.map { it.getInt("itag") }.toSet()
++    val video = indexed.filter { it.isVideo && it.itag in tags && it.transfer == 16 &&
++      it.mimeType == "video/webm" && it.codecs.startsWith("vp09.02.") }
++    // Each validated video index must identify one representation.
++    if (video.none { it.itag == primary } || video.distinctBy { it.itag }.size != video.size) return null
++    // Check duration before ranking eligible defaults on this response.
++    val audio = indexed.filter { a ->
++      a.isAudio && a.audioIsDefault && !a.isDrc &&
++        a.audioChannels in 1..2 && a.audioSampleRate in 8000..96000 &&
++        ((a.itag == 251 && a.mimeType == "audio/webm" && a.codecs == "opus") ||
++          (a.itag == 140 && a.mimeType == "audio/mp4" && a.codecs == "mp4a.40.2")) &&
++        video.all { kotlin.math.abs(it.approxDurationMs - a.approxDurationMs) <= 2000 }
++    }.maxByOrNull { it.itag } ?: return null
++    return Selection(rows, audio, (video + audio).associateBy { it.itag })
++  }
++
++  internal class Selection(
++    private val rows: List<JsonObject>,
++    private val audio: AdaptiveFormat,
++    val tracks: Map<Int, AdaptiveFormat>,
++  ) {
++    fun describe(
++      originals: Map<AdaptiveFormat, JsonObject> = emptyMap(),
++      url: (Int) -> String,
++    ): String? {
++      val video = rows.filter { it.getInt("itag") in tracks }.map { row ->
++        JsonObject(row).apply {
++          put("mimeType", "video/webm; codecs=\"vp9.2\"")
++          val tag = row.getInt("itag")
++          put("url", url(tag))
++          val src = originals[tracks.getValue(tag)]
++          if (src != null && !copyTags(src)) return null
++        }
++      }
++      val sound = JsonObject(audioInfo(audio, url(audio.itag)))
++      val src = originals[audio]
++      if (src != null && !sound.copyAudioMetadata(src)) return null
++      return JsonWriter.string(video + sound).takeIf { it.length <= 24576 }
++    }
++  }
++
++  private fun JsonObject.copyTags(src: JsonObject): Boolean {
++    if (!src.has("xtags")) return true
++    val text = src["xtags"] as? String ?: return false
++    if (text.length > 512 || text.any { it !in ' '..'~' || it == ';' }) return false
++    put("xtags", text)
++    return true
++  }
++
++  // Never merge an unfiltered response into the handoff. Preserve source
++  // identity on the selected representation and omit unknown optional fields.
++  private fun JsonObject.copyAudioMetadata(src: JsonObject): Boolean {
++    if (!copyTags(src)) return false
++    if (src.has("lastModified")) {
++      val value = src["lastModified"] as? String ?: return false
++      if (value.length !in 1..16 || value.any { it !in '0'..'9' } ||
++        value.toLong() !in 1..9_007_199_254_740_991L) return false
++      put("lastModified", value)
++    }
++    if (src.has("averageBitrate")) {
++      val value = src.getNumber("averageBitrate")?.toString()?.toIntOrNull() ?: return false
++      if (value !in 1..42_000_000) return false
++      put("averageBitrate", value)
++    }
++    if (src.has("audioQuality")) {
++      val quality = src["audioQuality"] as? String ?: return false
++      if (quality !in listOf("AUDIO_QUALITY_LOW", "AUDIO_QUALITY_MEDIUM", "AUDIO_QUALITY_HIGH")) return false
++      put("audioQuality", quality)
++    }
++    if (src.has("audioTrack")) {
++      val track = src["audioTrack"] as? JsonObject ?: return false
++      val info = track.filterKeys { it == "id" || it == "displayName" || it == "audioIsDefault" || it == "isAutoDubbed" }
++      for ((key, value) in info) {
++        if (key == "id" || key == "displayName") {
++          if (value !is String || value.length > 256 || value.any { it < ' ' }) return false
++        } else if (value !is Boolean) return false
++      }
++      if (info.isNotEmpty()) put("audioTrack", info)
++    }
++    return true
++  }
++
++  internal fun audioInfo(a: AdaptiveFormat, address: String) = mapOf(
++    "itag" to a.itag, "url" to address,
++    "mimeType" to "${a.mimeType}; codecs=\"${a.codecs}\"",
++    "bitrate" to a.bitrate,
++    "audioSampleRate" to a.audioSampleRate.toString(), "audioChannels" to a.audioChannels,
++    "quality" to "tiny", "projectionType" to "RECTANGULAR",
++    "contentLength" to a.contentLength.toString(), "approxDurationMs" to a.approxDurationMs.toString(),
++    "initRange" to mapOf("start" to a.initStart.toString(), "end" to a.initEnd.toString()),
++    "indexRange" to mapOf("start" to a.indexStart.toString(), "end" to a.indexEnd.toString()),
++  )
++}
 diff --git a/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt b/app/src/main/java/app/hdrtube/yt/EmbeddedPlayer.kt
 new file mode 100644
 index 0000000..87af4b9
@@ -4754,10 +5487,10 @@ index 0000000..87af4b9
 +}
 diff --git a/app/src/main/java/app/hdrtube/yt/HdrProbe.kt b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
 new file mode 100644
-index 0000000..e948c10
+index 0000000..b008fa9
 --- /dev/null
 +++ b/app/src/main/java/app/hdrtube/yt/HdrProbe.kt
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,266 @@
 +package app.hdrtube.yt
 +
 +import android.content.ContentProvider
@@ -4774,7 +5507,6 @@ index 0000000..e948c10
 +import app.hdrtube.net.Http
 +import java.util.concurrent.atomic.AtomicReference
 +import app.hdrtube.decoder.TegraVp9
-+import app.hdrtube.decoder.DirectVp9
 +
 +/** The binder can answer a new session before the main thread has opened its surface.
 + * Publish ownership and text together. An old session must never reveal the next layer. */
@@ -4796,13 +5528,7 @@ index 0000000..e948c10
 +  companion object {
 +    // Only a fixed reason code crosses the process boundary. Do not
 +    // pass error messages, links or account details into the TV page.
-+    internal fun refusal(error: Throwable): Bundle? {
-+      if (error !is PlaybackException || !error.loginRequired) return null
-+      return Bundle().apply {
-+        putBoolean("hdr", false)
-+        putBoolean("loginRequired", true)
-+      }
-+    }
++    internal fun refusal(error: Throwable): Bundle? = DirectCalls.refusal(error)
 +
 +    // Only an explicit Shorts route may use a portrait, square or
 +    // sub-4K recording. Never infer this from duration or force a
@@ -4891,22 +5617,8 @@ index 0000000..e948c10
 +  override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
 +    if (callingPackage != "io.gh.reisxd.tizentube.cobalt.hdr") return null
 +    if (method == "warm") return Bundle.EMPTY
-+    // A single-stream host checks the local decoder once per document.
-+    // Do not start the GPU, open a Surface, or resolve a second video here.
-+    if (arg == "1" && method == "codecInfo") return Bundle().apply {
-+      putBoolean("available", TegraVp9.supportsDirect())
-+      putBoolean("singleStream", true)
-+    }
-+    if (arg == "1" && (method == "codecSupport" || method == "codec")) {
-+      TegraVp9.prepare(requireNotNull(context))
-+      val available = TegraVp9.supportsDirect()
-+      if (method == "codecSupport") return Bundle().apply {
-+        putBoolean("available", available)
-+        putBoolean("prepared", available && TegraVp9.programsReady())
-+      }
-+      if (!available || extras == null) return null
-+      val endpoint = DirectVp9.open(extras) ?: return null
-+      return Bundle().apply { putBinder("codec", endpoint) }
++    if (method == "tracks" || method == "codecInfo" || method == "codecSupport" || method == "codec") {
++      return DirectCalls.handle(context ?: return null, method, arg, extras, initializeNetwork = false)
 +    }
 +    if (arg == null || !videoId.matches(arg)) return null
 +    val ctx = requireNotNull(context)
@@ -5903,8 +6615,111 @@ index 0000000..d33d678
 +    return replacement
 +  }
 +}
+diff --git a/app/src/main/java/app/hdrtube/yt/ShieldDecoderProvider.kt b/app/src/main/java/app/hdrtube/yt/ShieldDecoderProvider.kt
+new file mode 100644
+index 0000000..95bbedc
+--- /dev/null
++++ b/app/src/main/java/app/hdrtube/yt/ShieldDecoderProvider.kt
+@@ -0,0 +1,97 @@
++package app.hdrtube.yt
++
++import android.content.ContentProvider
++import android.content.ContentValues
++import android.content.Context
++import android.database.Cursor
++import android.net.Uri
++import android.os.Binder
++import android.os.Bundle
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
++import app.hdrtube.App
++import app.hdrtube.decoder.DirectVp9
++import app.hdrtube.decoder.TegraVp9
++import app.hdrtube.net.NewPipeDownloader
++import org.schabi.newpipe.extractor.NewPipe
++import java.util.Locale
++
++/** Private to TizenTube HDR. The decoder process has no launcher or player activity. */
++class ShieldDecoderProvider : ContentProvider() {
++  override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
++    if (Binder.getCallingUid() != Process.myUid()) return null
++    return DirectCalls.handle(context ?: return null, method, arg, extras, initializeNetwork = true)
++  }
++
++  override fun onCreate(): Boolean = true
++  override fun getType(uri: Uri): String? = null
++  override fun insert(uri: Uri, values: ContentValues?): Uri? = null
++  override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
++  override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
++  override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
++                     selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
++}
++
++internal object DirectCalls {
++  private val videoId = Regex("[A-Za-z0-9_-]{11}")
++
++  // Initializing the extractor for a capability check can delay the first TV paint.
++  private val initializeExtractor = lazy {
++    val locale = Locale.getDefault()
++    NewPipe.init(NewPipeDownloader(), App.youTubeLocalization(locale), App.youTubeCountry(locale))
++  }
++
++  internal fun refusal(error: Throwable): Bundle? {
++    if (error !is PlaybackException || !error.loginRequired) return null
++    return Bundle().apply {
++      putBoolean("hdr", false)
++      putBoolean("loginRequired", true)
++    }
++  }
++
++  fun handle(
++    context: Context, method: String, arg: String?, extras: Bundle?, initializeNetwork: Boolean
++  ): Bundle? {
++    if (method == "tracks") {
++      if (arg == null || !videoId.matches(arg) || !TegraVp9.supportsDirect()) return null
++      val begin = SystemClock.elapsedRealtime()
++      return try {
++        // A clear PQ format in the active response lets driver setup overlap
++        // the existing track request. A title, Short or live flag alone cannot
++        // trigger this. No window or frame pool is allocated by prepare().
++        val pagePq = extras?.getBoolean("pagePq") == true
++        if (pagePq) TegraVp9.prepare(context)
++        if (initializeNetwork) initializeExtractor.value
++        val info = DirectSession.open(arg, extras?.getBoolean("short") == true) ?: return Bundle.EMPTY
++        if (!pagePq) TegraVp9.prepare(context)
++        Log.i("ShieldHDR", "Indexed PQ ready in "+(SystemClock.elapsedRealtime()-begin)+"ms")
++        Bundle().apply { putString("tracks", info) }
++      } catch (failure: Exception) {
++        Log.w("ShieldHDR", "Indexed track lookup unavailable: "+failure.javaClass.simpleName)
++        refusal(failure)
++      }
++    }
++    // A single-stream host checks the local decoder once per document.
++    // Do not start the GPU, open a Surface, or resolve a second video here.
++    if (arg == "1" && method == "codecInfo") return Bundle().apply {
++      putBoolean("available", TegraVp9.supportsDirect())
++      putBoolean("singleStream", true)
++    }
++    if (arg == "1" && (method == "codecSupport" || method == "codec")) {
++      TegraVp9.prepare(context)
++      val available = TegraVp9.supportsDirect()
++      if (method == "codecSupport") return Bundle().apply {
++        putBoolean("available", available)
++        putBoolean("prepared", available && TegraVp9.programsReady())
++      }
++      if (!available || extras == null) return null
++      val endpoint = DirectVp9.open(extras) ?: return null
++      return Bundle().apply {
++        putBinder("codec", endpoint)
++        putBoolean("notifyDetached", extras.getBoolean("notifyDetached"))
++      }
++    }
++    return null
++  }
++}
 diff --git a/app/src/main/java/app/hdrtube/yt/YouTube.kt b/app/src/main/java/app/hdrtube/yt/YouTube.kt
-index 011d51d..1445f38 100644
+index 011d51d..dc6738b 100644
 --- a/app/src/main/java/app/hdrtube/yt/YouTube.kt
 +++ b/app/src/main/java/app/hdrtube/yt/YouTube.kt
 @@ -60,6 +60,8 @@ data class AdaptiveFormat(
@@ -5939,6 +6754,15 @@ index 011d51d..1445f38 100644
      }
      val vd = response.getObject("videoDetails")
      val streaming = response.getObject("streamingData")
+@@ -248,7 +255,7 @@ object YouTube {
+     )
+   }
+
+-  private fun parseFormat(videoId: String, f: JsonObject, cpn: String, durationSec: Long): AdaptiveFormat? {
++  internal fun parseFormat(videoId: String, f: JsonObject, cpn: String, durationSec: Long): AdaptiveFormat? {
+     return try {
+       var url = f.getString("url")
+       if (url == null) {
 @@ -305,6 +312,7 @@ object YouTube {
          audioTrackName = audioTrack.getString("displayName"),
          isDrc = f.getBoolean("isDrc", false),
@@ -6005,12 +6829,571 @@ index 0000000..1675278
 +    warm.discard()
 +  }
 +}
+diff --git a/app/src/test/java/app/hdrtube/DirectFormatsTest.kt b/app/src/test/java/app/hdrtube/DirectFormatsTest.kt
+new file mode 100644
+index 0000000..d8b4e2b
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/DirectFormatsTest.kt
+@@ -0,0 +1,182 @@
++package app.hdrtube
++
++import app.hdrtube.yt.DirectFormats
++import app.hdrtube.yt.PlaybackException
++import com.grack.nanojson.JsonArray
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonParser
++import org.junit.Assert.*
++import org.junit.Test
++
++class DirectFormatsTest {
++  private val id = "abcdefghijk"
++  private fun track() = JsonParser.`object`().from("""
++    {"itag":337,"mimeType":"video/webm; codecs=\"vp9.2\"","bitrate":30000000,
++     "width":3840,"height":2160,"fps":60,"quality":"hd2160","projectionType":"RECTANGULAR",
++     "colorInfo":{"primaries":"COLOR_PRIMARIES_BT2020",
++       "transferCharacteristics":"COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084",
++       "matrixCoefficients":"COLOR_MATRIX_COEFFICIENTS_BT2020_NCL"},
++     "averageBitrate":29000000,"lastModified":"1796000000000000","contentLength":"34871477183",
++     "approxDurationMs":"9694099","initRange":{"start":"0","end":"321"},
++     "indexRange":{"start":"322","end":"36442"}}
++  """.trimIndent())
++
++  private fun response(vararg tracks: JsonObject) = JsonObject().apply {
++    put("playabilityStatus", JsonObject(mapOf("status" to "OK")))
++    put("videoDetails", JsonObject(mapOf("videoId" to id)))
++    put("streamingData", JsonObject(mapOf("adaptiveFormats" to JsonArray.from(*tracks))))
++  }
++
++  @Test fun onlyExplicitMetadataIsReturnedAndInputIsNotModified() {
++    val t = track().apply {
++      for (field in listOf("url", "cipher", "signatureCipher", "qualityLabel")) put(field, "private")
++      getObject("indexRange")["extra"] = "private"
++    }
++    val result = DirectFormats.select(id, response(t, JsonObject(mapOf("itag" to 251))))!!
++    assertFalse(result.contains("private"))
++    assertEquals("private", t["url"])
++    val tracks = JsonParser.array().from(result)
++    assertEquals(1, tracks.size)
++    val row = tracks.getObject(0)
++    assertEquals("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", row["mimeType"])
++    assertEquals("34871477183", row["contentLength"])
++    assertEquals("2160p60 HDR", row["qualityLabel"])
++    assertEquals("322", row.getObject("indexRange")["start"])
++  }
++
++  @Test fun highestNativeTierForRecordingsAndShortsKeeps4kWhenAvailable() {
++    val lower = track().apply {
++      put("itag", 336)
++      put("width", 2560)
++      put("height", 1440)
++      put("quality", "hd1440")
++    }
++    val hd = track().apply {
++      put("itag", 335)
++      put("width", 1920)
++      put("height", 1080)
++      put("quality", "hd1080")
++    }
++    for ((choices, expected) in listOf(arrayOf(hd) to 335, arrayOf(lower) to 336,
++      arrayOf(hd, lower) to 336, arrayOf(lower, track(), hd) to 337)) {
++      val input = response(*choices)
++      val top = JsonParser.array().from(DirectFormats.select(id, input)!!).getObject(0)
++      assertEquals(expected, top.getInt("itag"))
++      assertEquals(60, top.getInt("fps"))
++      assertTrue(top.getString("qualityLabel").endsWith(" HDR"))
++    }
++    assertNull(DirectFormats.select(id, response(lower, track().apply { put("bitDepth", 8) })))
++    assertNull(DirectFormats.select(id, response(hd, JsonObject(lower).apply { put("fps", 120) })))
++    assertNotNull(DirectFormats.select(id, response(lower), short = true))
++    val tracks = JsonParser.array().from(DirectFormats.select(id, response(lower, track()))!!)
++    assertEquals(listOf(337, 336), tracks.map { (it as JsonObject).getInt("itag") })
++    assertNull(DirectFormats.select(id, response(track(), track())))
++  }
++
++  @Test fun nativeCropsKeepOriginalPixelsAndNominalQualityForRecordingsAndShorts() {
++    val dimensions = listOf(3840 to 2026, 2560 to 1350, 1920 to 1012, 1280 to 676)
++    val labels = listOf(2160, 1440, 1080, 720)
++    val tracks = dimensions.mapIndexed { index, (w, h) ->
++      track().apply {
++        put("width", w); put("height", h); put("fps", 30)
++        put("itag", 337 - index); put("quality", "hd${labels[index]}")
++      }
++    }
++    for (short in listOf(false, true)) {
++      val input = response(*tracks.reversed().toTypedArray())
++      val result = JsonParser.array().from(DirectFormats.select(id, input, short)!!)
++      assertEquals(tracks.size, result.size)
++      dimensions.forEachIndexed { index, (w, h) ->
++        val row = result.getObject(index)
++        assertEquals(337 - index, row.getInt("itag"))
++        assertEquals(w, row.getInt("width"))
++        assertEquals(h, row.getInt("height"))
++        assertEquals("${labels[index]}p HDR", row["qualityLabel"])
++      }
++      for ((w, h) in listOf(1920 to 800, 1440 to 1080, 800 to 1920, 1012 to 1920,
++        1920 to 801, 777 to 1283, 1279 to 719)) {
++        val t = JsonObject(tracks[2]).apply { put("width", w); put("height", h) }
++        val top = JsonParser.array().from(DirectFormats.select(id, response(t), short)!!).getObject(0)
++        assertEquals(w, top.getInt("width"))
++        assertEquals(h, top.getInt("height"))
++      }
++      val invalid = JsonObject(tracks[0]).apply { put("width", 3842) }
++      assertNull(DirectFormats.select(id, response(tracks[1], invalid), short))
++      assertNull(DirectFormats.select(id, response(tracks[1], track().apply { put("bitDepth", 8) }), short))
++    }
++  }
++
++  @Test fun shortsPreserveOrientationAndOfferHighestOriginalHdrFirst() {
++    val tiers = listOf(720 to 1280, 1080 to 1920, 1440 to 2560, 2160 to 3840)
++    for (square in listOf(false, true)) {
++      val choices = mutableListOf<JsonObject>()
++      for ((i, size) in tiers.withIndex()) {
++        val (w, long) = size
++        val h = if (square) w else long
++        choices += track().apply {
++          put("itag", 334 + i)
++          put("width", w)
++          put("height", h)
++          put("quality", "hd$w")
++        }
++        val input = response(*choices.toTypedArray())
++        assertNotNull(DirectFormats.select(id, input))
++        val result = JsonParser.array().from(DirectFormats.select(id, input, short = true)!!)
++        val top = result.getObject(0)
++        assertEquals(334 + i, top.getInt("itag"))
++        assertEquals(w, top.getInt("width"))
++        assertEquals(h, top.getInt("height"))
++        assertEquals("${w}p60 HDR", top.getString("qualityLabel"))
++      }
++    }
++  }
++
++  @Test fun shortsDoNotTurnUnsupportedOrMislabeledVideoIntoHdr() {
++    for ((w, h) in listOf(63 to 2560, 2160 to 3841, 2160 to 4320, 2160 to 3848)) {
++      val input = response(track().apply { put("width", w); put("height", h) })
++      assertNull(DirectFormats.select(id, input, short = true))
++    }
++    val preview = track().apply {
++      put("itag", 333)
++      put("width", 480)
++      put("height", 854)
++      put("quality", "large")
++    }
++    assertNotNull(DirectFormats.select(id, response(preview), short = true))
++    val conflict = track().apply {
++      put("width", 2160)
++      put("height", 3840)
++      getObject("colorInfo")["transferCharacteristics"] = "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67"
++    }
++    assertNull(DirectFormats.select(id, response(conflict), short = true))
++  }
++
++  @Test fun rejectConflictingColorSizesDrmAndMalformedRanges() {
++    val changes = listOf<JsonObject.() -> Unit>(
++      { put("mimeType", "video/webm; codecs=\"vp9\"") },
++      { getObject("colorInfo")["transferCharacteristics"] = "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67" },
++      { getObject("colorInfo")["fullRange"] = true },
++      { getObject("colorInfo").remove("matrixCoefficients") },
++      { put("bitDepth", 12) }, { put("width", 2162); put("height", 2162) }, { put("quality", "hd1440") }, { put("fps", 120) },
++      { put("height", 4294969456L) }, { put("bitrate", 42000001) },
++      { put("drmFamilies", JsonArray.from("protected")) }, { put("targetDurationSec", 5) },
++      { getObject("indexRange")["start"] = "321" }, { put("contentLength", "36443") },
++      { put("lastModified", "1234abcd") }, { put("approxDurationMs", "0") },
++    )
++    for ((index, change) in changes.withIndex())
++      assertNull("mutation $index", DirectFormats.select(id, response(track().apply(change)), short = true))
++  }
++
++  @Test fun noPlaybackLookupForInvalidIdAndNoRecoveryFromLoginRequired() {
++    assertNull(DirectFormats.response("../bad",""))
++    val r = response(track())
++    assertNull(DirectFormats.select("abcdefghijz", r))
++    r.getObject("videoDetails")["isLive"] = true
++    assertNull(DirectFormats.select(id, r))
++    r.getObject("videoDetails").remove("isLive")
++    r.getObject("streamingData")["licenseInfos"] = JsonArray()
++    assertNull(DirectFormats.select(id, r))
++    r.getObject("playabilityStatus")["status"] = "LOGIN_REQUIRED"
++    assertTrue(assertThrows(PlaybackException::class.java) { DirectFormats.select(id, r) }.loginRequired)
++  }
++}
+diff --git a/app/src/test/java/app/hdrtube/DirectLiveTest.kt b/app/src/test/java/app/hdrtube/DirectLiveTest.kt
+new file mode 100644
+index 0000000..acf2960
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/DirectLiveTest.kt
+@@ -0,0 +1,130 @@
++package app.hdrtube
++
++import app.hdrtube.yt.DirectLive
++import app.hdrtube.yt.PlaybackException
++import com.grack.nanojson.JsonArray
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonParser
++import org.junit.Assert.*
++import org.junit.Test
++
++/** Inert unit-test inputs only. No player requests or media access. */
++class DirectLiveTest {
++  private val id = "abcdefghijk"
++  private fun row(tag: Int, mime: String) = JsonObject(mapOf(
++    "itag" to tag, "mimeType" to mime, "targetDurationSec" to 5, "maxDvrDurationSec" to 14400,
++    "url" to "https://example.googlevideo.com/videoplayback?itag=$tag&foo=a%2Bb",
++  ))
++  private fun video(uhd: Boolean = false) = row(if (uhd) 337 else 336, "video/webm; codecs=\"vp9.2\"").apply {
++    put("width", if (uhd) 3840 else 2560)
++    put("height", if (uhd) 2160 else 1440)
++    put("quality", if (uhd) "hd2160" else "hd1440")
++    put("bitrate", if (uhd) 30000000 else 9916000)
++    put("fps", 60)
++    put("projectionType", "RECTANGULAR")
++    put("colorInfo", JsonObject(mapOf("primaries" to "COLOR_PRIMARIES_BT2020",
++      "transferCharacteristics" to "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084",
++      "matrixCoefficients" to "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL")))
++  }
++  private fun audio(opus: Boolean = true): JsonObject {
++    val a = if (opus) row(251, "audio/webm; codecs=\"opus\"") else row(140, "audio/mp4; codecs=\"mp4a.40.2\"")
++    return a.apply { put("audioSampleRate", "48000"); put("audioChannels", 2); put("bitrate", 128000) }
++  }
++  private fun response(vararg rows: JsonObject) = JsonObject().apply {
++    put("playabilityStatus", JsonObject(mapOf("status" to "OK")))
++    put("videoDetails", JsonObject(mapOf("videoId" to id, "isLive" to true, "isLiveContent" to true)))
++    put("streamingData", JsonObject(mapOf("adaptiveFormats" to JsonArray.from(*rows))))
++  }
++  private fun pair(vararg rows: JsonObject) = JsonParser.array().from(DirectLive.select(id, response(*rows))!!)
++
++  @Test fun fullNativePairKeepsTheExactAddressesAndLiveTimingOnly() {
++    val v = video().apply { put("qualityLabel", "1440p60 HDR"); put("unused", "private") }
++    val a = audio()
++    val result = pair(a, v)
++    assertEquals(2, result.size)
++    for ((index, original) in listOf(v, a).withIndex()) {
++      val row = result.getObject(index)
++      assertEquals(original["url"], row["url"])
++      assertEquals(5, row.getInt("targetDurationSec"))
++      assertEquals(14400, row.getInt("maxDvrDurationSec"))
++      assertEquals(original.filterKeys { it != "unused" }, row)
++    }
++    assertEquals("private", v["unused"])
++    assertEquals(337, pair(v, a, video(true)).getObject(0).getInt("itag"))
++    assertFalse(pair(video(), a).getObject(0).has("qualityLabel"))
++  }
++
++  @Test fun livePairsKeepHighestNativeCropsAndPortraitDimensions() {
++    for ((w, h) in listOf(3840 to 2026, 2026 to 3840, 2160 to 3840, 2160 to 3824,
++      3840 to 2025, 2160 to 3825, 3839 to 2159)) {
++      val top = video(true).apply {
++        put("width", w); put("height", h); put("qualityLabel", "2160p60 HDR")
++      }
++      val row = pair(video(), top, audio()).getObject(0)
++      assertEquals(337, row.getInt("itag"))
++      assertEquals(w, row.getInt("width"))
++      assertEquals(h, row.getInt("height"))
++      assertEquals(top["qualityLabel"], row["qualityLabel"])
++      val cropped = JsonObject(top).apply { put("qualityLabel", "${minOf(w, h)}p60 HDR") }
++      assertEquals(cropped["qualityLabel"], pair(cropped, audio()).getObject(0)["qualityLabel"])
++    }
++    val portrait = video().apply { put("width", 1350); put("height", 2560) }
++    assertEquals(336, pair(portrait, audio()).getObject(0).getInt("itag"))
++    val largerSdr = video(true).apply {
++      put("itag", 315); put("mimeType", "video/webm; codecs=\"vp9\""); remove("colorInfo")
++    }
++    assertNull(DirectLive.select(id, response(portrait, largerSdr, audio())))
++  }
++
++  @Test fun requireOneMatchingNormalLanguageAndDuration() {
++    val aac = audio(false)
++    assertEquals(140, pair(video(), aac).getObject(1).getInt("itag"))
++    assertEquals(251, pair(aac, video(), audio()).getObject(1).getInt("itag"))
++    val labeled = audio().apply { put("audioTrack", JsonObject(mapOf("audioIsDefault" to true))) }
++    val alternate = audio().apply { put("audioTrack", JsonObject(mapOf("audioIsDefault" to false))) }
++    assertEquals(251, pair(video(), alternate, labeled).getObject(1).getInt("itag"))
++    assertNull(DirectLive.select(id, response(video(), alternate)))
++    assertNull(DirectLive.select(id, response(video(), audio(), audio())))
++    val changes = listOf<JsonObject.() -> Unit>(
++      { put("targetDurationSec", 2) }, { remove("targetDurationSec") }, { remove("maxDvrDurationSec") },
++      { put("audioSampleRate", "bad") }, { put("audioChannels", 6) }, { put("isDrc", true) },
++      { put("audioTrack", JsonObject(mapOf("audioIsDefault" to true, "isAutoDubbed" to true))) },
++      { put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"") }, { put("indexRange", JsonObject()) },
++    )
++    for ((i, change) in changes.withIndex())
++      assertNull("audio $i", DirectLive.select(id, response(video(), audio().apply(change))))
++  }
++
++  @Test fun unsafeOrUnsupportedPrimaryNeverFallsThroughToLowerVideo() {
++    val changes = listOf<JsonObject.() -> Unit>(
++      { remove("url") }, { put("url", "https://example.org/videoplayback?itag=337") },
++      { put("url", video()["url"]) }, { put("url", getString("url") + "&sq=11") },
++      { put("url", getString("url") + "&range=0-90") }, { put("cipher", "") },
++      { put("signatureCipher", "") }, { put("drmFamilies", JsonArray()) }, { put("isEncrypted", true) },
++      { put("width", 3842) }, { put("height", 2161) }, { put("width", 62) },
++      { put("quality", "hd1440") }, { put("qualityLabel", "1440p60 HDR") }, { put("bitDepth", 12) }, { put("fps", 61) }, { put("bitrate", 42000001) },
++      { put("mimeType", "video/webm; codecs=\"vp9\"") }, { put("fullRange", true) },
++      { getObject("colorInfo").remove("matrixCoefficients") },
++      { getObject("colorInfo")["transferCharacteristics"] = "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67" },
++      { remove("targetDurationSec") }, { put("initRange", JsonObject()) }, { put("contentLength", "100") },
++    )
++    for ((i, change) in changes.withIndex())
++      assertNull("video $i", DirectLive.select(id, response(video(true).apply(change), video(), audio())))
++  }
++
++  @Test fun requireCurrentPlayableUnprotectedOrdinaryLive() {
++    fun input() = response(video(), audio())
++    assertNull(DirectLive.select("abcdefghijz", input()))
++    for (key in listOf("isLive", "isLiveContent"))
++      assertNull(DirectLive.select(id, input().apply { getObject("videoDetails").remove(key) }))
++    for (key in listOf("isUpcoming", "isPostLiveDvr", "isLowLatencyLiveStream"))
++      assertNull(DirectLive.select(id, input().apply { getObject("videoDetails")[key] = true }))
++    assertNull(DirectLive.select(id, input().apply { getObject("streamingData")["licenseInfos"] = JsonArray() }))
++    for ((name, flag) in listOf("daiConfig" to "enableDai", "livePlayerConfig" to "hasSubfragmentedWebm")) {
++      val blocked = input().apply { put("playerConfig", JsonObject(mapOf(name to JsonObject(mapOf(flag to true))))) }
++      assertNull(DirectLive.select(id, blocked))
++    }
++    val denied = input().apply { getObject("playabilityStatus")["status"] = "LOGIN_REQUIRED" }
++    assertTrue(assertThrows(PlaybackException::class.java) { DirectLive.select(id, denied) }.loginRequired)
++  }
++}
+diff --git a/app/src/test/java/app/hdrtube/DirectSessionTest.kt b/app/src/test/java/app/hdrtube/DirectSessionTest.kt
+new file mode 100644
+index 0000000..fcb63a3
+--- /dev/null
++++ b/app/src/test/java/app/hdrtube/DirectSessionTest.kt
+@@ -0,0 +1,229 @@
++package app.hdrtube
++
++import app.hdrtube.yt.AdaptiveFormat
++import app.hdrtube.yt.DirectFormats
++import app.hdrtube.yt.DirectSession
++import com.grack.nanojson.JsonArray
++import com.grack.nanojson.JsonObject
++import com.grack.nanojson.JsonParser
++import org.junit.Assert.*
++import org.junit.Test
++
++class DirectSessionTest {
++  private val id = "abcdefghijk"
++  private val video = AdaptiveFormat(
++    itag = 337, url = "private-video", mimeType = "video/webm", codecs = "vp09.02.51.10.01.09.16.09.00",
++    bitrate = 30000000, width = 3840, height = 2160, fps = 60,
++    initStart = 0, initEnd = 321, indexStart = 322, indexEnd = 36442,
++    contentLength = 34871477183L, approxDurationMs = 9694099, isHdr = true,
++    audioSampleRate = 0, audioChannels = 0, audioIsDefault = false, audioTrackName = null,
++    isDrc = false, transfer = 16,
++  )
++  private val lower = video.copy(itag = 336, width = 2560, height = 1440, url = "private-lower")
++  private val opus = video.copy(
++    itag = 251, url = "private-audio", mimeType = "audio/webm", codecs = "opus", bitrate = 128000,
++    width = 0, height = 0, fps = 0, initEnd = 257, indexStart = 258, indexEnd = 3011,
++    contentLength = 155105584, approxDurationMs = video.approxDurationMs + 12, isHdr = false,
++    audioSampleRate = 48000, audioChannels = 2, audioIsDefault = true,
++    audioTrackName = "English", transfer = -1,
++  )
++  private val aac = opus.copy(itag = 140, mimeType = "audio/mp4", codecs = "mp4a.40.2",
++    audioSampleRate = 44100, url = "private-aac")
++
++  // Use the actual validated descriptors without contacting the player API.
++  private fun rows(vararg videos: AdaptiveFormat, short: Boolean = false): List<JsonObject> {
++    val formats = JsonArray()
++    for (v in videos) formats.add(JsonObject(mapOf(
++      "itag" to v.itag, "mimeType" to "video/webm; codecs=\"${v.codecs}\"", "bitDepth" to 10,
++      "width" to v.width, "height" to v.height, "quality" to "hd${v.height}", "fps" to v.fps,
++      "bitrate" to v.bitrate, "averageBitrate" to v.bitrate, "projectionType" to "RECTANGULAR",
++      "lastModified" to "1796000000000000", "contentLength" to v.contentLength.toString(),
++      "approxDurationMs" to v.approxDurationMs.toString(),
++      "initRange" to JsonObject(mapOf("start" to "0", "end" to v.initEnd.toString())),
++      "indexRange" to JsonObject(mapOf("start" to v.indexStart.toString(), "end" to v.indexEnd.toString())),
++      "colorInfo" to JsonObject(mapOf(
++        "primaries" to "COLOR_PRIMARIES_BT2020",
++        "transferCharacteristics" to "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084",
++        "matrixCoefficients" to "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL",
++      )),
++    )))
++    val response = JsonObject(mapOf(
++      "playabilityStatus" to JsonObject(mapOf("status" to "OK")),
++      "videoDetails" to JsonObject(mapOf("videoId" to id)),
++      "streamingData" to JsonObject(mapOf("adaptiveFormats" to formats)),
++    ))
++    val safe = DirectFormats.select(id, response, short) ?: return emptyList()
++    return JsonParser.array().from(safe).map { it as JsonObject }
++  }
++
++  @Test fun pairedDescriptorsPreserveHdrAndExactTrackOffsets() {
++    val input = rows(lower, video).take(1)
++    val selected = DirectSession.pair(input, listOf(lower, opus, video))!!
++    assertEquals("vp09.02.51.10.01.09.16.09.00", selected.tracks.getValue(337).codecs)
++    val output = selected.describe { "https://media.googlevideo.com/videoplayback?itag=$it" }!!
++    assertFalse(output.contains("private"))
++    val tracks = JsonParser.array().from(output).map { it as JsonObject }
++    assertEquals(listOf(337, 251), tracks.map { it.getInt("itag") })
++    tracks.forEach { assertTrue(DirectSession.validMediaUrl(it.getString("url"), it.getInt("itag"))) }
++    val first = tracks.first()
++    assertEquals("video/webm; codecs=\"vp9.2\"", first["mimeType"])
++    assertEquals("2160p60 HDR", first["qualityLabel"])
++    assertEquals("34871477183", first["contentLength"])
++    assertEquals(input.first()["initRange"], first["initRange"])
++    assertEquals(input.first()["indexRange"], first["indexRange"])
++    assertEquals(input.first()["colorInfo"], first["colorInfo"])
++    assertFalse(input.first().has("url"))
++    assertEquals("video/webm; codecs=\"${video.codecs}\"", input.first()["mimeType"])
++    val audio = tracks.last()
++    assertEquals("audio/webm; codecs=\"opus\"", audio["mimeType"])
++    assertEquals("48000", audio["audioSampleRate"])
++    assertEquals(2, audio.getInt("audioChannels"))
++    assertEquals("155105584", audio["contentLength"])
++    assertEquals(opus.approxDurationMs.toString(), audio["approxDurationMs"])
++    assertEquals(mapOf("start" to "0", "end" to "257"), audio["initRange"])
++    assertEquals(mapOf("start" to "258", "end" to "3011"), audio["indexRange"])
++  }
++
++  @Test fun eachMediaUrlMustMatchItsOwnItagAndTheExpectedHttpsEndpoint() {
++    val url = "https://media.googlevideo.com/videoplayback?itag=337&extra=data"
++    assertTrue(DirectSession.validMediaUrl(url, 337))
++    assertFalse(DirectSession.validMediaUrl(url, 251))
++    for (bad in listOf(url.replace("https:", "http:"), url.replace(".com/", ".com:444/"),
++      url.replace("media.", "user@media."), url.replace(".com/", ".com.invalid/"),
++      url.replace("media.", "bad"), url.replace("videoplayback", "other"),
++      url.substringBefore('?'), "$url&itag=337", "$url&range=0-1", "$url#fragment",
++      url + "a".repeat(8192))) {
++      assertFalse(DirectSession.validMediaUrl(bad, 337))
++    }
++  }
++
++  @Test fun missingPrimaryNeverSilentlySelectsALowerTier() {
++    val streams = listOf(lower, opus)
++    val native = DirectSession.pair(rows(lower), streams)!!
++    assertEquals(setOf(336, 251), native.tracks.keys)
++    assertEquals("1440p60 HDR", JsonParser.array().from(native.describe { "media/$it" }!!)
++      .getObject(0).getString("qualityLabel"))
++    assertNull(DirectSession.pair(rows(lower, video), streams))
++    val short = DirectSession.pair(rows(lower, short = true), streams)!!
++    assertEquals(setOf(336, 251), short.tracks.keys)
++    val topOnly = DirectSession.pair(rows(lower, video), listOf(video, opus))!!
++    assertEquals(listOf(337, 251), JsonParser.array().from(topOnly.describe { "media/$it" }!!)
++      .map { (it as JsonObject).getInt("itag") })
++  }
++
++  @Test fun onlyOneDefaultLanguageIsPairedAndOpusWinsOverAac() {
++    val input = rows(video)
++    val alternate = opus.copy(audioIsDefault = false, audioTrackName = "Spanish", url = "alternate")
++    val drc = opus.copy(isDrc = true)
++    val selected = DirectSession.pair(input, listOf(video, alternate, aac, drc, opus, alternate))!!
++    assertEquals(mapOf(337 to video, 251 to opus), selected.tracks)
++    val fallback = DirectSession.pair(input, listOf(video, alternate, aac, drc))!!
++    assertEquals(mapOf(337 to video, 140 to aac), fallback.tracks)
++    assertNull(DirectSession.pair(input, listOf(video, alternate, drc)))
++    assertNull(DirectSession.pair(input, listOf(video)))
++  }
++
++  @Test fun bothTracksRequireAnIndexAndMediaAfterIt() {
++    val input = rows(video)
++    for (track in listOf(video, opus)) {
++      val other = if (track.isVideo) opus else video
++      for (invalid in listOf(track.copy(initEnd = -1), track.copy(indexEnd = 0),
++        track.copy(contentLength = track.indexEnd + 1), track.copy(approxDurationMs = 0))) {
++        assertNull(DirectSession.pair(input, listOf(invalid, other)))
++      }
++    }
++    assertNull(DirectSession.pair(input, listOf(video.copy(transfer = 18), opus)))
++    assertNull(DirectSession.pair(input, listOf(video.copy(codecs = "vp09.00.51.08"), opus)))
++    assertNull(DirectSession.pair(input, listOf(video, opus.copy(audioChannels = 6))))
++  }
++
++  @Test fun audioMustBeWithinTwoSecondsOfEveryIncludedVideo() {
++    val input = rows(video, lower)
++    for (sign in listOf(-1, 1)) {
++      val limit = opus.copy(approxDurationMs = video.approxDurationMs + sign * 2000)
++      assertNotNull(DirectSession.pair(input, listOf(video, lower, limit)))
++      val outside = limit.copy(approxDurationMs = limit.approxDurationMs + sign)
++      assertNull(DirectSession.pair(input, listOf(video, outside)))
++      val drift = lower.copy(approxDurationMs = opus.approxDurationMs + sign * 2001)
++      assertNull(DirectSession.pair(input, listOf(video, drift, opus)))
++    }
++  }
++
++  @Test fun selectedTrackCarriesItsOwnIdentityAndNoUnrelatedFields() {
++    val alternate = opus.copy(audioIsDefault = false, audioTrackName = "Other")
++    val picked = DirectSession.pair(rows(video), listOf(video, alternate, opus))!!
++    val selectedAudio = JsonObject(mapOf(
++      "itag" to 251, "xtags" to "lang=en", "lastModified" to "1796000000000007",
++      "averageBitrate" to 121212, "audioQuality" to "AUDIO_QUALITY_HIGH",
++      "audioTrack" to JsonObject(mapOf("id" to "en.0", "displayName" to "English",
++        "audioIsDefault" to true, "isAutoDubbed" to false, "extra" to "unrelated")),
++      "url" to "unrelated", "raw" to "unrelated",
++    ))
++    val sources = java.util.IdentityHashMap<AdaptiveFormat, JsonObject>()
++    sources[video] = JsonObject(mapOf("itag" to 337, "xtags" to "fmt=hdr"))
++    sources[opus] = selectedAudio
++    sources[alternate] = JsonObject(mapOf("itag" to 251, "xtags" to "lang=other"))
++    sources[opus.copy()] = JsonObject(mapOf("itag" to 251, "xtags" to "unrelated"))
++    val result = picked.describe(sources) { "media/$it" }!!
++    assertFalse(result.contains("unrelated"))
++    val tracks = JsonParser.array().from(result)
++    assertEquals("fmt=hdr", tracks.getObject(0).getString("xtags"))
++    val audio = tracks.getObject(1)
++    assertEquals("media/251", audio.getString("url"))
++    assertEquals("lang=en", audio.getString("xtags"))
++    assertEquals("1796000000000007", audio.getString("lastModified"))
++    assertEquals(121212, audio.getInt("averageBitrate"))
++    assertEquals(128000, audio.getInt("bitrate"))
++    assertEquals("AUDIO_QUALITY_HIGH", audio.getString("audioQuality"))
++    assertEquals(mapOf("id" to "en.0", "displayName" to "English", "audioIsDefault" to true,
++      "isAutoDubbed" to false), audio.getObject("audioTrack"))
++    assertEquals("unrelated", selectedAudio.getString("url"))
++  }
++
++  @Test fun noInventedOptionalMetadataOnAnUnlabeledRecording() {
++    val picked = DirectSession.pair(rows(video), listOf(video, aac))!!
++    val audio = JsonParser.array().from(picked.describe(mapOf(aac to JsonObject())) { "media/$it" }!!)
++      .getObject(1)
++    for (field in listOf("lastModified", "averageBitrate", "xtags", "audioTrack", "audioQuality"))
++      assertFalse(field, audio.has(field))
++  }
++
++  @Test fun malformedIdentityAndNoncontiguousAudioIndexesAreRejected() {
++    val picked = DirectSession.pair(rows(video), listOf(video, opus))!!
++    for (bad in listOf(
++      "lastModified" to "9007199254740992", "lastModified" to "not-digits", "lastModified" to 4,
++      "averageBitrate" to 12.5, "averageBitrate" to 0, "audioTrack" to "bad",
++      "audioTrack" to JsonObject(mapOf("audioIsDefault" to 1)), "audioQuality" to "bad",
++      "xtags" to "bad;data", "xtags" to "bad\ndata",
++    )) assertNull(bad.first, picked.describe(mapOf(opus to JsonObject(mapOf(bad)))) { "media/$it" })
++    for (invalid in listOf(opus.copy(initStart = -1), opus.copy(indexStart = -1),
++      opus.copy(indexStart = 259), opus.copy(indexEnd = 200), opus.copy(indexEnd = Long.MAX_VALUE)))
++      assertNull(DirectSession.pair(rows(video), listOf(video, invalid)))
++  }
++
++  @Test fun skipUnusableDefaultsBeforeChoosingFormatPreference() {
++    val input = rows(video)
++    for (bad in listOf(
++      opus.copy(approxDurationMs = video.approxDurationMs + 2001),
++      opus.copy(targetDurationSec = 5),
++      opus.copy(bitrate = 0),
++      opus.copy(initEnd = 0, indexStart = 1),
++    )) {
++      val selected = DirectSession.pair(input, listOf(video, bad, aac))
++      assertEquals(aac, selected?.tracks?.get(140))
++    }
++  }
++
++  @Test fun rejectInvalidAudioWithoutAnotherDefault() {
++    val input = rows(video)
++    for (bad in listOf(
++      opus.copy(targetDurationSec = 5), opus.copy(bitrate = 0),
++      opus.copy(initEnd = 0, indexStart = 1),
++    )) assertNull(DirectSession.pair(input, listOf(video, bad)))
++  }
++
++  @Test fun sameVideoItagMustNotBindASecondRepresentationToTheFirstIndex() {
++    val duplicate = video.copy(url = "other", initEnd = 479, indexStart = 480, width = 1920)
++    assertNull(DirectSession.pair(rows(video), listOf(video, duplicate, opus)))
++  }
++}
 diff --git a/app/src/test/java/app/hdrtube/DirectStreamTest.kt b/app/src/test/java/app/hdrtube/DirectStreamTest.kt
 new file mode 100644
-index 0000000..9d88376
+index 0000000..ec10664
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/DirectStreamTest.kt
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,258 @@
 +package app.hdrtube
 +
 +import app.hdrtube.decoder.DirectStream
@@ -6019,6 +7402,179 @@ index 0000000..9d88376
 +import org.junit.Test
 +
 +class DirectStreamTest {
++  private val tick = 16_666_667L
++  private val epoch = 1_000_000_000L
++  private fun ready() = DirectStream.Startup().also { start ->
++    listOf(0L, 17_000L, 33_000L, 50_000L, 67_000L).forEach(start::sample)
++  }
++
++  @Test fun lateFirstReleaseJoinsTheAudioClockWithoutAnExtraGap() {
++    val s = ready()
++    for (i in 0..11) {
++      val raw = epoch + (if (i < 5) i else i + 4) * tick
++      val target = s.present(raw, raw + if (i == 0) tick else -tick, tick)
++      assertEquals(epoch + (i + 4) * tick, target)
++      assertEquals(i >= 5, s.done)
++    }
++  }
++
++  @Test fun provisionalBacklogKeepsFutureTargetsUntilTheAudioClockAdvances() {
++    val s = ready()
++    // A slow swapchain acquire between two releases. The delayed release
++    // is still on time for the first corrected sequence.
++    val late = listOf(19L, 7L, 36L, 30L, 29L, -48L, -49L)
++    for (i in late.indices) {
++      val raw = epoch + (if (i < 5) i else i + 4) * tick
++      assertEquals(epoch + (i + 4) * tick, s.present(raw, raw + late[i] * 1_000_000L, tick))
++      assertEquals(i >= 5, s.done)
++    }
++  }
++
++  @Test fun noClockJumpReturnsToOriginalTimingInOrder() {
++    val s = ready()
++    var last = 0L
++    repeat(40) { i ->
++      val deadline = epoch + i * tick
++      val actual = s.present(deadline, deadline + if (i == 0) 25_000_000L else 0L, tick)
++      assertTrue(actual > last && actual >= deadline)
++      if (i > 0) assertTrue(actual - last >= 12_000_000L)
++      last = actual
++    }
++    assertTrue(s.done)
++    assertEquals(epoch + 39 * tick, last)
++  }
++
++  @Test fun lateStartTakesOnlyThePartOfTheCorrectionThatIsStillMissing() {
++    val s = ready()
++    for (i in 0..16) {
++      val jump = when {
++        i < 5 -> 0
++        i < 11 -> 2
++        else -> 3
++      }
++      val raw = epoch + (i + jump) * tick
++      val target = s.present(raw, raw + if (i == 0) 7_000_000L else -tick, tick)
++      assertEquals(epoch + (i + 3) * tick, target)
++      assertEquals(i >= 11, s.done)
++    }
++  }
++
++  @Test fun firstReleaseRequiresRealFastPicturesAndALateDeadline() {
++    for (s in listOf(DirectStream.Startup(),
++      DirectStream.Startup().apply { repeat(6) { sample(it * 33_333L) } },
++      DirectStream.Startup().apply { repeat(4) { sample(it * 16_666L) } })) {
++      assertEquals(epoch, s.present(epoch, epoch, tick))
++      assertTrue(s.done)
++    }
++    for (interval in listOf(0L, 20_000_000L, 33_333_333L))
++      assertEquals(epoch, ready().present(epoch, epoch + 1, interval))
++    for (raw in listOf(-1L, 0L, epoch + tick, epoch - 2 * tick)) {
++      val s = ready()
++      assertEquals(raw, s.present(raw, epoch, tick))
++      assertTrue(s.done)
++    }
++  }
++
++  @Test fun discardOrDiscontinuityEndsStartupAdjustment() {
++    for (next in listOf(-1L, 0L, epoch, epoch + 10 * tick)) {
++      val s = ready()
++      assertTrue(s.present(epoch, epoch + tick, tick) > epoch)
++      assertEquals(next, s.present(next, next, tick))
++      assertTrue(s.done)
++      assertEquals(epoch, s.present(epoch, epoch + tick, tick))
++    }
++  }
++
++  @Test fun progressingClockNeverReversesAQueuedTargetOnShortOrLateReleases() {
++    for (late in listOf(0L, 32_000_000L)) {
++      val s = ready()
++      var last = s.present(epoch, epoch + 10_000_000L, tick)
++      assertEquals(epoch + 3 * tick, last)
++      for (i in 0..40) {
++        val raw = epoch + 14_000_000L + i * tick
++        val target = s.present(raw, raw + late, tick)
++        assertTrue(target >= last && target >= raw)
++        if (i == 0 && late == 0L) assertEquals(last + 14_000_000L, target)
++        last = target
++      }
++      assertTrue(s.done)
++      assertEquals(epoch + 14_000_000L + 40 * tick, last)
++    }
++  }
++
++  @Test fun missingRateUsesFourConsecutiveVisibleIntervals() {
++    val q = DirectStream.Releases(0f)
++    listOf(0L, 17_000, 33_000, 50_000).forEach(q::picture)
++    assertEquals(0L, q.interval)
++    q.picture(67_000)
++    assertEquals(16_666_667L, q.interval)
++    val p = q.add(1, 1, 100_000_000)
++    q.add(1, 2, 116_666_666)
++    assertTrue(q.superseded(p, 160_000_000, 146_000_000))
++    q.picture(400_000)
++    assertEquals(0L, q.interval)
++    assertFalse(q.superseded(p, 160_000_000, 146_000_000))
++    listOf(420_000L, 440_000, 460_000, 480_000).forEach(q::picture)
++    assertEquals(20_000_000L, q.interval)
++    q.reset()
++    assertEquals(0L, q.interval)
++    repeat(20) { q.picture(it * 33_333L) }
++    assertEquals(0L, q.interval)
++    val film = DirectStream.Releases(24f)
++    repeat(20) { film.picture(it * 16_667L) }
++    assertEquals(0L, film.interval)
++  }
++
++  @Test fun roundedFortyEightAndRateChangesNeverInheritFastCadence() {
++    val q = DirectStream.Releases(0f)
++    repeat(25) { q.picture(((it * 1000L + 24) / 48) * 1000) }
++    assertEquals(0L, q.interval)
++    repeat(5) { q.picture(520_000L + it * 20_000L) }
++    assertEquals(20_000_000L, q.interval)
++    q.picture(616_667L)
++    assertEquals(0L, q.interval)
++    assertNull(q.add(1, 8, 100_000_000L))
++    listOf(633_333L, 650_000L, 666_667L).forEach(q::picture)
++    assertEquals(16_666_667L, q.interval)
++  }
++
++  @Test fun lateDrawNeedsARecentPictureAndAnOverdueSuccessor() {
++    val q = DirectStream.Releases(60f)
++    val old = q.add(3, 5, 100_000_000)
++    q.take(old)
++    fun late(last: Long = 146_000_000) = q.superseded(old, 160_000_000, last)
++    assertFalse(late())
++    q.add(3, 7, 118_000_000)
++    assertFalse(late())
++    q.add(3, 6, 144_000_000)
++    assertFalse(late())
++    val next = q.add(3, 6, 116_666_666)
++    assertFalse(late(0))
++    assertFalse(late(125_000_000))
++    assertFalse(q.superseded(old, 142_000_000, 138_000_000))
++    assertTrue(late())
++    q.take(next)
++    assertFalse(late())
++  }
++
++  @Test fun cannotSubstituteAcrossSeeksPausesDiscardsOrRingWraps() {
++    val q = DirectStream.Releases(60f)
++    val old = q.add(3, 15, 100_000_000)
++    val future = q.add(4, 16, 117_000_000)
++    fun late() = q.superseded(old, 160_000_000, 150_000_000)
++    assertFalse(late())
++    q.add(3, 32, 117_000_000)
++    assertFalse(late())
++    q.add(3, 16, 99_000_000)
++    assertFalse(late())
++    assertNull(q.add(3, 17, 0))
++    assertNull(q.add(3, 17, -1))
++    assertNull(DirectStream.Releases(30f).add(3, 16, 117_000_000))
++    q.add(3, 16, 117_000_000)
++    q.take(future)
++    assertTrue(late())
++  }
++
 +  private fun key(vararg bytes: Int): ByteBuffer =
 +    ByteBuffer.allocateDirect(16).apply {
 +      position(5)
@@ -6036,13 +7592,34 @@ index 0000000..9d88376
 +    assertNull(DirectStream.header(key(0x9b),5,1))
 +  }
 +
++  private fun sizedKey(w: Int, h: Int): ByteBuffer {
++    val x = w - 1
++    val y = h - 1
++    return key(0x92,0x49,0x83,0x42,0x50 or (x ushr 13),x ushr 5,
++      (x shl 3) or (y ushr 13),y ushr 5,y shl 3)
++  }
++
 +  @Test fun adaptiveKeyframesUseTheirVisibleWidthIncludingPartialBlocks() {
 +    for ((w, h) in listOf(256 to 144, 426 to 240, 640 to 360, 854 to 480, 1280 to 720, 1920 to 1080)) {
-+      val x = w - 1
-+      val y = h - 1
-+      val packet = key(0x92,0x49,0x83,0x42,0x50 or (x ushr 13),x ushr 5,
-+        (x shl 3) or (y ushr 13),y ushr 5,y shl 3)
-+      assertEquals(DirectStream.Size(w, h), DirectStream.header(packet,5,9))
++      assertEquals(DirectStream.Size(w, h), DirectStream.header(sizedKey(w,h),5,9))
++    }
++  }
++
++  @Test fun visibleKeyframeSizesAreBoundedInEitherOrientation() {
++    for ((w, h) in listOf(720 to 1280, 1080 to 1920, 1440 to 2560, 2160 to 3840)) {
++      assertEquals(DirectStream.Size(w, h), DirectStream.header(sizedKey(w,h),5,9))
++      assertEquals(DirectStream.Size(w, w), DirectStream.header(sizedKey(w,w),5,9))
++    }
++    for ((w, h) in listOf(64 to 64, 480 to 854, 360 to 640, 240 to 426, 144 to 256,
++      720 to 1920, 1440 to 2558, 3840 to 2026, 2560 to 1350, 1920 to 1012,
++      1280 to 676, 1920 to 800, 1440 to 1080, 64 to 3840, 65 to 64, 1920 to 801,
++      641 to 355, 1279 to 719, 777 to 1283, 2159 to 3839)) {
++      assertEquals(DirectStream.Size(w, h), DirectStream.header(sizedKey(w,h),5,9))
++      assertEquals(DirectStream.Size(h, w), DirectStream.header(sizedKey(h,w),5,9))
++    }
++    for ((w, h) in listOf(63 to 64, 64 to 63, 2161 to 2161, 3841 to 2160,
++      2160 to 3848, 3840 to 3840, 3840 to 2162, 2160 to 7680)) {
++      assertThrows(IllegalArgumentException::class.java) { DirectStream.header(sizedKey(w,h),5,9) }
 +    }
 +  }
 +
@@ -6077,10 +7654,10 @@ index 0000000..9d88376
 +}
 diff --git a/app/src/test/java/app/hdrtube/DirectVp9Test.kt b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
 new file mode 100644
-index 0000000..08b7bbd
+index 0000000..911bf02
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/DirectVp9Test.kt
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,336 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
@@ -6100,6 +7677,7 @@ index 0000000..08b7bbd
 +import java.util.concurrent.LinkedBlockingQueue
 +import java.util.concurrent.TimeUnit
 +import org.junit.Assert.*
++import org.junit.Before
 +import org.junit.Test
 +import org.junit.runner.RunWith
 +import org.robolectric.RobolectricTestRunner
@@ -6117,9 +7695,13 @@ index 0000000..08b7bbd
 +    companion object {
 +      val events = CopyOnWriteArrayList<String>()
 +      var waiting = -1L
-+      val close = CountDownLatch(1)
-+      val firstStage = CountDownLatch(1)
-+      val outputReady = CountDownLatch(1)
++      lateinit var close: CountDownLatch
++      lateinit var firstStage: CountDownLatch
++      lateinit var outputReady: CountDownLatch
++      lateinit var opening: CountDownLatch
++      val primed = CopyOnWriteArrayList<Long>()
++      var openResult = 1
++      var primeResult = 1
 +      var draining = false
 +      @Implementation @JvmStatic fun nOpen(width: Int, height: Int, threads: Int): Long {
 +        events.add("open ${width}x$height")
@@ -6143,8 +7725,13 @@ index 0000000..08b7bbd
 +      @Implementation @JvmStatic fun nClose(ctx: Long) { events.add("close"); close.countDown() }
 +      @Implementation @JvmStatic fun nReleaseHeld(handle: Long) { events.add("release $handle") }
 +      @Implementation @JvmStatic fun nOpenOutput(ctx: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int {
++        opening.countDown()
 +        check(outputReady.await(2, TimeUnit.SECONDS))
-+        return 1
++        return openResult
++      }
++      @Implementation @JvmStatic fun nPrimeOutput(handle: Long): Int {
++        primed.add(handle)
++        return primeResult
 +      }
 +      @Implementation @JvmStatic fun nStage(handle: Long, surface: Surface, fps: Float, metadata: FloatArray?): Int {
 +        firstStage.countDown()
@@ -6161,8 +7748,22 @@ index 0000000..08b7bbd
 +    }
 +  }
 +
-+  private class Endpoint : AutoCloseable {
++  @Before fun resetGpu() {
++    Gpu.close = CountDownLatch(1)
++    Gpu.firstStage = CountDownLatch(1)
++    Gpu.outputReady = CountDownLatch(1)
++    Gpu.opening = CountDownLatch(1)
++    Gpu.primed.clear()
++    Gpu.events.clear()
++    Gpu.waiting = -1L
++    Gpu.draining = false
++    Gpu.openResult = 1
++    Gpu.primeResult = 1
++  }
++
++  private class Endpoint(firstOnly: Boolean = false) : AutoCloseable {
 +    val events = LinkedBlockingQueue<String>()
++    val detached = CountDownLatch(1)
 +    val texture = SurfaceTexture(0)
 +    val target = Surface(texture)
 +    val shared = SharedMemory.create("testVp9", DirectStream.RING)
@@ -6177,6 +7778,7 @@ index 0000000..08b7bbd
 +          3 -> "out ${data.readInt()} ${data.readLong()}"
 +          4 -> "error ${data.readString()}"
 +          5 -> "presented ${data.readLong()}"
++          6 -> { detached.countDown(); return true }
 +          else -> "unknown $code"
 +        }
 +        events.add("$gen $value")
@@ -6192,6 +7794,8 @@ index 0000000..08b7bbd
 +      putParcelable("surface", target)
 +      putBinder("callback", client)
 +      putBoolean("frameEvents", true)
++      putBoolean("notifyDetached", true)
++      putBoolean("firstPictureOnly", firstOnly)
 +      putInt("fps", 60)
 +      putInt("colorTransfer", 6); putInt("colorStandard", 6); putInt("colorRange", 2)
 +    })) { org.robolectric.shadows.ShadowLog.getLogsForTag("ShieldHDR").joinToString { it.throwable?.stackTraceToString() ?: it.msg } }
@@ -6232,6 +7836,7 @@ index 0000000..08b7bbd
 +    override fun close() {
 +      Gpu.outputReady.countDown()
 +      command(5,0)
++      assertTrue(detached.await(2, TimeUnit.SECONDS))
 +      SharedMemory.unmap(bytes)
 +      texture.release()
 +      assertTrue(Gpu.close.await(2, TimeUnit.SECONDS))
@@ -6248,8 +7853,74 @@ index 0000000..08b7bbd
 +        if (i < 7) assertNull(ep.events.poll())
 +      }
 +      repeat(8) { i -> ep.expect("1 out $i ${100L+i}") }
++      assertEquals(listOf(100L), Gpu.primed)
 +      ShadowSystemClock.advanceBy(Duration.ofMillis(400))
 +      ep.drain()
++      assertNull(ep.events.poll())
++    }
++  }
++
++  @Test fun failedHdrOutputIsRetiredBeforeARealPictureCanUseIt() {
++    Endpoint().use { ep ->
++      ep.start(1)
++      Gpu.openResult = 0
++      ep.input(1, 0, 100, true)
++      Gpu.outputReady.countDown()
++      ep.expect("1 error HDR output setup failed")
++      assertTrue(Gpu.close.await(2, TimeUnit.SECONDS))
++      assertTrue(Gpu.primed.isEmpty())
++      assertEquals(1L, Gpu.firstStage.count)
++      assertTrue(Gpu.events.none { it.startsWith("show ") })
++    }
++  }
++
++  @Test fun failedPrimeNeverStagesOrReportsAFrame() {
++    Endpoint().use { ep ->
++      ep.start(1)
++      Gpu.primeResult = 0
++      ep.input(1, 0, 100, true)
++      Gpu.outputReady.countDown()
++      ep.expect("1 error HDR output priming failed")
++      assertTrue(Gpu.close.await(2, TimeUnit.SECONDS))
++      assertEquals(listOf(100L), Gpu.primed)
++      assertEquals(1L, Gpu.firstStage.count)
++      assertTrue(Gpu.events.none { it.startsWith("show ") })
++    }
++  }
++
++  @Test fun badgeOnlyReportsFirstRealPresentationAgainAfterSeek() {
++    Endpoint(firstOnly = true).use { ep ->
++      Gpu.outputReady.countDown()
++      for (gen in 1..2) {
++        ep.start(gen)
++        repeat(3) { i -> ep.input(gen, i, 100L+i, i==0) }
++        ep.drain()
++        ShadowSystemClock.advanceBy(Duration.ofMillis(300))
++        val base = 3 * (gen - 1)
++        repeat(3) { i -> ep.expect("$gen out ${base+i} ${100L+i}") }
++        ep.command(3,gen) { writeInt(base); writeLong(-1) }
++        ep.command(3,gen) { writeInt(base+1); writeLong(0) }
++        ep.expect("$gen presented 101")
++        ep.command(3,gen) { writeInt(base+2); writeLong(0) }
++        ep.drain()
++        assertNull(ep.events.poll())
++        if (gen == 1) ep.command(4,gen)
++      }
++      assertEquals(listOf(100L), Gpu.primed)
++    }
++  }
++
++  @Test fun seekDuringSlowOpenNeverClearsThePreviousPicture() {
++    Endpoint().use { ep ->
++      ep.start(1)
++      ep.input(1, 0, 100L, true)
++      assertTrue(Gpu.opening.await(2, TimeUnit.SECONDS))
++      ep.command(4,1)
++      ep.barrier("decoder")
++      Gpu.outputReady.countDown()
++      ep.drain()
++      assertTrue(Gpu.primed.isEmpty())
++      assertEquals(1L, Gpu.firstStage.count)
 +      assertNull(ep.events.poll())
 +    }
 +  }
@@ -7726,10 +9397,10 @@ index 0000000..84fe2d6
 +}
 diff --git a/app/src/test/java/app/hdrtube/TegraVp9Test.kt b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
 new file mode 100644
-index 0000000..55fa4d9
+index 0000000..1837675
 --- /dev/null
 +++ b/app/src/test/java/app/hdrtube/TegraVp9Test.kt
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,213 @@
 +package app.hdrtube
 +
 +import android.graphics.SurfaceTexture
@@ -7853,6 +9524,7 @@ index 0000000..55fa4d9
 +  class NativeCalls {
 +    companion object {
 +      val events = mutableListOf<String>()
++      @Implementation @JvmStatic fun nPrimeOutput(handle: Long): Int = error("unexpected PQ clear")
 +      @Implementation @JvmStatic fun nOpenOutput(ctx: Long, target: Surface, fps: Float, metadata: FloatArray?): Int {
 +        events += "open $ctx $fps ${metadata?.get(8)}"
 +        return 1

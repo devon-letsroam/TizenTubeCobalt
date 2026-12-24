@@ -8,8 +8,6 @@
 #endif
 #if TILE==16 && defined(DIRECT_INTER)
 #define LANES 64
-#elif TILE == 16
-#define LANES (TILE*(TILE+8)/4)
 #else
 #define LANES 32
 #endif
@@ -30,9 +28,6 @@ layout(push_constant) uniform Params {
 
 #define W (TILE/2)
 #define SW (PITCH/2)
-#if TILE == 16
-shared vec4 tmp[W*SW];
-#endif
 
 vec4 gatherAt(int index, vec2 p) {
     if (index == 0) return vec4(textureGather(ref0,p));
@@ -42,8 +37,8 @@ vec4 gatherAt(int index, vec2 p) {
 
 // 2x2 quad order TL TR BL BR. Clamp to this plane at every boundary.
 vec4 quad(int index, ivec2 pos, ivec2 low, ivec2 high, vec2 invSize, bool inside) {
-    if (inside) return gatherAt(index,vec2(pos+1)*invSize).wzxy;
-    vec4 q = gatherAt(index,vec2(clamp(pos,low,high-1)+1)*invSize).wzxy;
+    if (inside) return gatherAt(index,vec2(pos+ivec2(9,1))*invSize).wzxy;
+    vec4 q = gatherAt(index,vec2(clamp(pos,low,high-1)+ivec2(9,1))*invSize).wzxy;
     if (pos.x < low.x)  q=q.xxzz;
     if (pos.x >=high.x) q=q.yyww;
     if (pos.y < low.y)  q=q.xyxy;
@@ -85,12 +80,8 @@ vec4 across(vec4 a, vec4 e, int k, int index, ivec2 p, ivec2 low, ivec2 high, ve
 #endif
     return horizontal(a,mid,e,k);
 }
+#if TILE != 16
 vec4 down(vec4 a, int j, int k) {
-#if TILE == 16
-    vec4 b=tmp[j+W],c=tmp[j+2*W],d=tmp[j+3*W],e=tmp[j+4*W];
-    return filter8(a,vec4(a.zw,b.xy),b,vec4(b.zw,c.xy),
-                   c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false);
-#else
     // Split the vertical dot product across two groups of lanes.
     // Inputs have already rounded to whole 10-bit samples, so both
     // four-tap partials and the final sum are exact multiples of 1/128.
@@ -110,10 +101,10 @@ vec4 down(vec4 a, int j, int k) {
     vec4 w=taps[k/4+int((lane&gap)!=0u)];
     vec4 partial=a*w.x+vec4(a.zw,b.xy)*w.y+b*w.z+vec4(b.zw,c)*w.w;
     return clamp(partial+subgroupShuffleXor(partial,gap)+0.5,0.0,1023.0);
-#endif
 }
+#endif
 
-#ifdef DIRECT_INTER
+#if defined(DIRECT_INTER) || TILE==16
 // One sampler choice and one normalized position cover all samples.
 void neighbors(sampler2D src, vec2 p, out vec4 a, out vec4 mid, out vec4 e) {
     a=textureGatherOffset(src,p,ivec2(-4,0)).wzxy;
@@ -128,13 +119,13 @@ void neighbors(sampler2D src, vec2 p, out vec4 a, out vec4 mid, out vec4 e) {
 vec4 sourcePair(int index,ivec2 p,int cx,vec2 invSize) {
     vec4 a;
     if (cx!=0) {
-        vec2 uv=vec2(p+ivec2(4,0))*invSize;
+        vec2 uv=vec2(p+ivec2(12,0))*invSize;
         vec4 mid,e;
         if (index==0) neighbors(ref0,uv,a,mid,e);
         else if (index==1) neighbors(ref1,uv,a,mid,e);
         else neighbors(ref2,uv,a,mid,e);
         a=horizontal(a,mid,e,cx*4);
-    } else a=gatherAt(index,vec2(p)*invSize).wzxy*65535.0+0.5;
+    } else a=gatherAt(index,vec2(p+ivec2(8,0))*invSize).wzxy*65535.0+0.5;
     return a;
 }
 
@@ -162,7 +153,7 @@ void gatherEnds16(sampler2D tex,vec2 uv,vec2 uvEnd,bool fy,
 void span16(int refA,ivec2 p,int cx,int cy,vec2 invSize,
             out vec4 a,out vec4 m,out vec4 e) {
     bool fy=cy!=0;
-    int u=p.x+(cx!=0?4:0);
+    int u=p.x+(cx!=0?12:8);
     vec2 uv=vec2(u,p.y+4)*invSize;
     vec2 last=vec2(u,p.y+16)*invSize;
     if (cx!=0) {
@@ -191,7 +182,7 @@ ivec4 fourRows(vec4 a,vec4 e,int k) {
                    c,vec4(c.zw,d.xy),d,vec4(d.zw,e.xy),k,false));
 }
 ivec4 stationaryPair(int refA,int refB,ivec2 p,vec2 invSize) {
-    vec2 uv=vec2(p)*invSize;
+    vec2 uv=vec2(p+ivec2(8,0))*invSize;
     ivec4 a=ivec4(gatherAt(refA,uv)*65535.0+0.5);
     ivec4 b=ivec4(gatherAt(refB,uv)*65535.0+0.5);
     return ((a+b+1)>>1).wzxy;
@@ -232,7 +223,7 @@ ivec4 interior(int index,ivec2 origin,int cx,int cy,int lane) {
     if (cy==0) return ivec4(sourcePair(index,p,cx,invSize));
     vec4 a,topRight,middle,midRight,e,lowRight,topCenter,lowCenter,midCenter;
     bool fx=cx!=0;
-    vec2 uv=vec2(p+ivec2(fx?4:0,4))*invSize;
+    vec2 uv=vec2(p+ivec2(fx?12:8,4))*invSize;
     if (index==0) bothRows(ref0,uv,fx,a,topRight,middle,midRight,e,lowRight,
                           topCenter,lowCenter,midCenter);
     else if (index==1) bothRows(ref1,uv,fx,a,topRight,middle,midRight,e,lowRight,
@@ -269,6 +260,7 @@ ivec4 interior(int index,ivec2 origin,int cx,int cy,int lane) {
 #endif
 #endif
 
+#if TILE!=16
 ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high, bool uv, int lane) {
     ivec2 stepXY=2*ivec2(lane%W,lane/W);
     ivec2 motion=ivec2(int(mv<<16)>>16,int(mv)>>16)*(uv?1:2);
@@ -288,48 +280,174 @@ ivec4 predict(int index, uint mv, int kernel, ivec2 base, ivec2 low, ivec2 high,
     } else a=a*65535.0+0.5;
     if (phase.y==0) return ivec4(a);
     a=floor(a);
-#if TILE==16
-    tmp[lane]=a;
-    barrier();
-    if (lane>=W*W) return ivec4(0);
-#endif
     return ivec4(down(a,lane,(kernel*16+phase.y)*8));
 }
 
+#endif
+
 void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value);
-#if defined(DIRECT_INTER) && TILE==16
-// The warp spans sixteen columns and eight rows. Each lane owns an upper
-// and lower 2x2 quad of the same 16x16 prediction. The center eight rows
-// supply both filters, so all 96 source quads are processed exactly once.
+void storeSpan(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value,int gap);
+#if defined(COMPOUND_INTER)
+// Each job is a complete 4- or 16-lane shuffle group. Its references
+// use the same in-plane gathers as ordinary single-reference jobs.
+ivec4 smallPair(int refNo,uint source,int high,int kernel,int lane) {
+    ivec2 origin=ivec2(source&4095u,(source>>12)&8191u);
+    int px=int((source>>25)&15u),py=int(source>>29)|(high<<3);
+    int cx=px==0?0:(kernel*16+px)*2;
+    int cy=py==0?0:(kernel*16+py)*2;
+    return interior(refNo,origin,cx,cy,lane);
+}
+void main() {
+    int lane=int(gl_SubgroupInvocationID);
+    int job=int(gl_WorkGroupID.x)*(32/(W*W))+lane/(W*W);
+    if (job>=count) return;
+    lane&=W*W-1;
+    uvec4 cmd=block[first/4+job];
+    ivec2 pos=ivec2(cmd.x&4092u,(cmd.x>>12)&8191u);
+    int kernel=int(cmd.x>>29);
+    ivec4 p=smallPair(int((cmd.x>>25)&1u),cmd.y,int(cmd.x&1u),kernel,lane);
+    ivec4 q=smallPair(2,cmd.z,int((cmd.x>>1)&1u),kernel,lane);
+    writePrediction(lane,pos,2*ivec2(lane%W,lane/W),cmd.w,(p+q+1)>>1);
+}
+#elif TILE==16 && !defined(DIRECT_INTER)
+// One complete subgroup handles both halves of a general 16x16 job.
+// Keep border replication before horizontal filtering. Every subgroup uses
+// identical reference, phase and edge decisions, even for compound motion.
+vec4 row16(int index,ivec2 p,int cx,ivec2 low,ivec2 high,vec2 invSize,bool inside) {
+    vec4 a=quad(index,p,low,high,invSize,inside);
+    if (cx==0) return a*65535.0+0.5;
+    vec4 b=quad(index,p+ivec2(8,0),low,high,invSize,inside);
+    return horizontal(a,vec4(0),b,cx*4);
+}
+void main() {
+    int job=int(gl_WorkGroupID.x);
+    if (job>=count) return;
+    int lane=int(gl_SubgroupInvocationID);
+    uvec4 cmd=block[first/4+job];
+    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
+    ivec2 delta=2*ivec2(lane%W,lane/W);
+    bool uv=pos.y>=height;
+    ivec2 low=uv?ivec2(pos.x>=width/2?width/2:0,height):ivec2(0);
+    ivec2 high=low+((ivec2(p0,p3)-1)>>(uv?1:0));
+    int kernel=int(cmd.x>>29);
+    int refA=int((cmd.x>>25)&3u),refB=int((cmd.x>>27)&3u);
+    vec2 scale=intBitsToFloat(ivec2(p1,p2));
+    ivec4 top=ivec4(0),bottom=ivec4(0);
+    for (int refNo=0;refNo<(refB==3?1:2);refNo++) {
+        uint mv=refNo==0?cmd.y:cmd.z;
+        int index=refNo==0?refA:refB;
+        ivec2 motion=ivec2(int(mv<<16)>>16,int(mv)>>16)*(uv?1:2);
+        ivec2 phase=motion&ivec2(15);
+        int cx=phase.x==0?0:(kernel*16+phase.x)*2;
+        int cy=phase.y==0?0:(kernel*16+phase.y)*2;
+        ivec2 radius=ivec2(notEqual(phase,ivec2(0)));
+        ivec2 origin=pos+(motion>>4)-3*radius;
+        bool inside=all(greaterThanEqual(origin,low)) &&
+                    all(lessThanEqual(origin+15+8*radius,high));
+        ivec2 p=origin+delta;
+        vec4 a,m,e;
+        if (inside) {
+            span16(index,p+1,cx,cy,scale,a,m,e);
+        } else {
+            a=row16(index,p,cx,low,high,scale,false);
+            m=row16(index,p+ivec2(0,8),cx,low,high,scale,false);
+            if (cy!=0) e=row16(index,p+ivec2(0,16),cx,low,high,scale,false);
+        }
+        if (cy==0) {
+            top+=ivec4(a);
+            bottom+=ivec4(m);
+        } else {
+            a=floor(a); m=floor(m); e=floor(e);
+            top+=fourRows(a,m,cy*4);
+            bottom+=fourRows(m,e,cy*4);
+        }
+    }
+    if (refB!=3) {
+        top=(top+1)>>1;
+        bottom=(bottom+1)>>1;
+    }
+    writePrediction(lane,pos,delta,cmd.w,top);
+    writePrediction(lane,pos,delta+ivec2(0,8),cmd.w,bottom);
+}
+#elif defined(DIRECT_INTER) && TILE==16
+// One subgroup handles exactly one job. Keep the translator's natural
+// superblock ordering for both reference counts without per-band dispatches.
+// A stationary pair has zero sources. Encoded origins always include +1.
+void unpackPair(uint src,int high,int kernel,out ivec2 p,out int cx,out int cy) {
+    p=ivec2(src&4095u,(src>>12)&8191u);
+    int px=int((src>>25)&15u),py=int(src>>29)|(high<<3);
+    cx=px==0?0:(kernel*16+px)*2;
+    cy=py==0?0:(kernel*16+py)*2;
+}
+void predict16(int refNo,ivec2 p,int cx,int cy,vec2 scale,bool chroma8,
+               out ivec4 top,out ivec4 bottom) {
+    vec4 a,m,e;
+    span16(refNo,p,cx,chroma8?0:cy,scale,a,m,e);
+    if (cy==0) {
+        top=ivec4(a);
+        bottom=ivec4(m);
+    } else {
+        a=floor(a); m=floor(m);
+        top=fourRows(a,m,cy*4);
+        if (!chroma8) bottom=fourRows(m,floor(e),cy*4);
+    }
+}
 void main() {
     int lane=int(gl_SubgroupInvocationID);
     int job=int(gl_WorkGroupID.x)*(LANES/32)+int(gl_SubgroupID);
     if (job>=count) return;
     uvec4 cmd=block[first/4+job];
-    ivec2 pos=ivec2(cmd.x&4095u,(cmd.x>>12)&8191u);
+    ivec2 pos=ivec2(cmd.x&4092u,(cmd.x>>12)&8191u);
     ivec2 delta=2*ivec2(lane%W,lane/W);
-    vec2 invSize=intBitsToFloat(ivec2(p1,p2));
+    vec2 scale=intBitsToFloat(ivec2(p1,p2));
     int refA=int((cmd.x>>25)&3u),refB=int((cmd.x>>27)&3u);
+    int kernel=int(cmd.x>>29);
+    // A subgroup also holds two matched chroma jobs. Each eight-lane
+    // row reads four pairs from U and four from V. The existing
+    // horizontal shuffles stay within each four-lane neighborhood.
+    bool chroma8=cmd.y!=0u && refB<2;
+    int gap=W;
+    uint residual=cmd.w;
     ivec4 top,bottom;
-    if (refB!=3) {
-        top=stationaryPair(refA,refB,pos+1+delta,invSize);
-        bottom=stationaryPair(refA,refB,pos+1+delta+ivec2(0,8),invSize);
+    if (cmd.y==0u) {
+        top=stationaryPair(refA,refB,pos+1+delta,scale);
+        bottom=stationaryPair(refA,refB,pos+1+delta+ivec2(0,8),scale);
     } else {
-        ivec2 p=ivec2(cmd.y&65535u,cmd.y>>16)+delta;
-        int cx=int(cmd.z&255u),cy=int(cmd.z>>8);
-        vec4 a,m,e;
-        span16(refA,p,cx,cy,invSize,a,m,e);
-        if (cy!=0) {
-            a=floor(a); m=floor(m); e=floor(e);
-            top=fourRows(a,m,cy*4);
-            bottom=fourRows(m,e,cy*4);
-        } else {
-            top=ivec4(a);
-            bottom=ivec4(m);
+        ivec2 p;
+        int cx,cy;
+        ivec2 srcDelta=delta;
+        if (chroma8) {
+            gap=width>>1;
+            delta.x&=7;
+            bool v=(lane&4)!=0;
+            srcDelta=delta+ivec2(v?gap:0,0);
+            if (refB==1) {
+                pos=ivec2((cmd.x&511u)*4u,((cmd.x>>9)&511u)*4u+uint(height));
+                residual=v?cmd.w:cmd.z;
+            } else residual=(cmd.w>>(v?16:0))&65535u;
+        }
+        if (refB==3) {
+            p=ivec2(cmd.y&65535u,cmd.y>>16);
+            cx=int(cmd.z&255u);
+            cy=int(cmd.z>>8);
+        } else if (refB==1) {
+            p=ivec2(cmd.y&2047u,(cmd.y>>11)&8191u);
+            cx=int(cmd.y>>24);
+            cy=int((cmd.x>>18)&127u);
+        } else unpackPair(cmd.y,int(cmd.x&1u),kernel,p,cx,cy);
+        predict16(refA,p+srcDelta,cx,cy,scale,chroma8,top,bottom);
+        if ((refB&1)==0) {
+            ivec4 otherTop,otherBottom;
+            unpackPair(cmd.z,int((cmd.x>>1)&1u),kernel,p,cx,cy);
+            predict16(2,p+srcDelta,cx,cy,scale,chroma8,otherTop,otherBottom);
+            top=(top+otherTop+1)>>1;
+            if (!chroma8) bottom=(bottom+otherBottom+1)>>1;
         }
     }
-    writePrediction(lane,pos,delta,cmd.w,top);
-    writePrediction(lane,pos,delta+ivec2(0,8),cmd.w,bottom);
+    // The same even/odd exchange now combines a U sample with its V
+    // counterpart. Only the output spacing of the second half changes.
+    storeSpan(lane,pos,delta,residual,top,gap);
+    if (!chroma8) writePrediction(lane,pos,delta+ivec2(0,8),residual,bottom);
 }
 #else
 void main() {
@@ -365,13 +483,10 @@ void main() {
         bool uv = pos.y>=height;
         ivec2 extent = ivec2(width,height)/(uv?2:1);
         ivec2 low = uv ? ivec2(pos.x>=extent.x?extent.x:0,height) : ivec2(0);
-        // The right edge may be rounded up in the stored picture only.
-        ivec2 high = low + ivec2(p0,height)/(uv?2:1) - 1;
+        // Reference storage is padded, the visible rectangle is not.
+        ivec2 high = low + ((ivec2(p0,p3)-1)>>(uv?1:0));
         value = predict(refA,cmd.y,kernel,pos,low,high,uv,lane);
         if (refB!=3) {
-#if TILE==16
-            barrier();
-#endif
             ivec4 other = predict(refB,cmd.z,kernel,pos,low,high,uv,lane);
             value = (value + other + 1)>>1;
         }
@@ -385,9 +500,27 @@ void main() {
 #endif
 
 void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value) {
+    storeSpan(lane,pos,delta,r,value,W);
+}
+void storeSpan(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value,int gap) {
     if (r!=0) {
         int stride=int((r>>24)&127u), n=int(r&0xffffffu);
         int loc=delta.y*stride+delta.x;
+#if TILE==16
+#ifdef DIRECT_INTER
+        if (stride==0) {
+            value+=bitfieldExtract(n-512,2,8);
+        } else
+#endif
+        // Compact inter residuals have one signed byte per row
+        // (pitch 1) or column (pitch 2). The original DC pitch is 0.
+        if (stride==1 || stride==2) {
+            int axis=stride==1?delta.y:delta.x;
+            int bits=int(data[n+(axis>>2)])>>((axis&2)*8);
+            int a=bitfieldExtract(bits,0,8), b=bitfieldExtract(bits,8,8);
+            value+=stride==1?ivec4(a,a,b,b):ivec4(a,b,a,b);
+        } else
+#endif
         if (int(r)<0) {
             int j=n+(loc>>2), bits=(delta.x&2)*8;
             int row0=int(data[j])>>bits;
@@ -403,6 +536,7 @@ void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value) {
         // Only a nonzero residual can move samples outside that range.
         value=clamp(value,0,1023);
     }
+    pos.x+=8;
     uvec4 v=uvec4(value);
 #if TILE>=16
     // Exchange the odd and even columns of neighboring half-rows. Each
@@ -412,9 +546,9 @@ void writePrediction(int lane,ivec2 pos,ivec2 delta,uint r,ivec4 value) {
     v=right?uvec4(hx.x,v.y,hx.y,v.w):uvec4(v.x,hx.x,v.z,hx.y);
     ivec2 outPos=pos+ivec2((delta.x&(W-1))+int(right),delta.y);
     imageStore(dstFrame,outPos,uvec4(v.x));
-    imageStore(dstFrame,outPos+ivec2(W,0),uvec4(v.y));
+    imageStore(dstFrame,outPos+ivec2(gap,0),uvec4(v.y));
     imageStore(dstFrame,outPos+ivec2(0,1),uvec4(v.z));
-    imageStore(dstFrame,outPos+ivec2(W,1),uvec4(v.w));
+    imageStore(dstFrame,outPos+ivec2(gap,1),uvec4(v.w));
 #else
     imageStore(dstFrame,pos+delta,uvec4(v.x));
     imageStore(dstFrame,pos+delta+ivec2(1,0),uvec4(v.y));

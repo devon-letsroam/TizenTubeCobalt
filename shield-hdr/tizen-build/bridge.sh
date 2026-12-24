@@ -1,9 +1,10 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-export PATH="$JAVA_HOME/bin:$HOME/Library/Android/sdk/build-tools/36.0.0:$PATH"
-sdk="$HOME/Library/Android/sdk/platforms/android-36/android.jar"
+export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/build-tools/36.0.0:$PATH"
+sdk="$ANDROID_HOME/platforms/android-36/android.jar"
 mkdir -p compiled
 sources=(bridge/*.java)
 direct=false

@@ -1,31 +1,38 @@
 # Cobalt direct VP9 HDR playback
 
-Run `python3 refresh.py` from `tizen-build` to build the single-stream host. The refresh checks the official 2.0.3 ARM media bridge and stops on an unfamiliar version or mismatched method. Update the pinned integration only after reviewing a new upstream build. The controller in `single/ShieldHdr.java` replaces the earlier overlay hook in the packaged host.
+Build the [decoder and host](../../README.md#build-locally) to get a single ARM64 APK. The installer uses a distinct application ID. The refresh tool checks the reviewed Cobalt 2.0.3 ARM64 release and media bridge methods before injecting [the single-player controller](single/ShieldHdr.java). Any changes to the release or bridge require review.
 
 ## Media path
 
-The local signed companion answers a capability query without starting a player. The activity requires a 3840×2160 HDR10 output at 59.9–60.1 Hz. On the top-level YouTube TV page, the extension allows supported clear WebM queries for 10-bit limited-range VP9 profile 2, 4:2:0 BT.2020 PQ. It checks native support for the equivalent generic VP9 container. It preserves the original WebM initialization segment, color metadata, compressed packets, audio and browser controls. Unsupported, encrypted and conflicting formats keep the platform behavior. If YouTube made its capability choices before the extension loaded, or supplies SDR only, the player may stay in SDR.
+The host checks for an active 3840×2160 HDR10 output at 59.9–60.1 Hz and the app’s own private decoder. A capability query loads the native library. Per-video GPU buffers open only for confirmed PQ playback.
 
-The codec factory accepts only explicitly signaled PQ, BT.2020, clear, untunneled VP9. The companion validates actual keyframe dimensions and bit depth. Reconstructed images stay in the decoder process. Cobalt releases them against its audio clock. The host marks HDR active only on a successful picture submission. Flush, error and close reset that signal. A display submission cannot establish final HDMI output or the TV's highlight rendering.
+On the top-level YouTube TV page, the WebM hook negotiates clear, limited-range, 10-bit VP9 Profile 2 with 4:2:0 BT.2020 PQ. The active player response, a selected card or the media title can prompt an HDR check. Live streams and Shorts may lack title labels, so the extension can check them directly. An SDR-only video stays in Cobalt. Encrypted sources, paid playback requiring licenses and ad playback are excluded.
 
-The codec follows Cobalt's selected track. Direct mode supports the tested landscape dimensions up to 3840×2160. Portrait playback and numbered live sources from the earlier independent player require separate verification in Cobalt. No external resolver is used as a fallback. Selecting SDR disables the extension for subsequent selections. The current codec remains intact until Cobalt changes it.
+On this Shield, Cobalt rejects a 2160×3840 VP9 size query even though the private decoder can play the original portrait video. For confirmed PQ above 2160 pixels tall, the hook tries the original and generic queries first. If both fail, it checks the same dimensions in landscape at the original bitrate and frame rate. The browser must also accept the generic WebM type without size hints. Only then can Cobalt use the dimensions in the original WebM header. The video stays upright at its encoded resolution.
 
-## Earlier test results
+For a supported video, the app’s private decoder provider looks for the highest original compatible HDR track up to 2160p60 and a matching default audio track. It validates the identifiers, index ranges, transfer function, projection, dimensions and duration. A 4K recording stays at 4K even under load. A recording that tops out at 1440p can play in 1440p HDR. Supported live sources use matched numbered segments at the live edge. Low-latency, subfragmented and time-shifted live playback keep their original player path. Portrait and square Shorts require supported dimensions and a genuine PQ stream.
 
-A private offline test used Cobalt's 32-bit WebContents and MediaSource
-on a Shield with the 64-bit companion. The fixture restricted the script to
-an isolated local page and used an offscreen PQ output in place of HDMI.
-The exact type was initially rejected. With the extension, one 4K recording
-and two 4K stress clips sent 4,139 releases to the decoder with no skipped
-pictures. Of 4,133 timed output buffers, 15 missed their target, all in the
-first 96 pictures of their runs. Later buffers met their deadlines but
-three intervals between them exceeded 25 ms. The strict whole-run timing
-check failed on all three clips. This test used silent video with the TV off.
-It leaves real audio, YouTube selection and panel output unverified.
+The app gives the selected pair to the **same Cobalt player**. It may start on the platform track while lookup completes. On a saved recording the first handoff may align to the preceding indexed WebM keyframe by up to 5.25 seconds. Manual seeks, timestamp links, Shorts and live playback keep their targets. A failed startup can restore the original source once. After the first picture, late frames alone cannot trigger a switch to SDR. If YouTube stops a confirmed HDR video, choosing Try again can request a fresh pair for that video.
+
+The codec accepts only clear, untunneled VP9 with explicit PQ and BT.2020. The private decoder checks the first keyframe and sends output through Cobalt’s video surface. Cobalt retains the audio clock, captions, controls and menus. The active HDR label requires a successful picture submission. Flush, error and close reset it. Confirm actual display output separately with Android’s active color mode and the TV’s HDR indicator.
+
+## Playback and display checks
+
+An incomplete player response can arrive before the new video ID or formats. The hook briefly rechecks the active page for up to 1.6 seconds. If the previous PQ codec still owns the surface, the hook rechecks the current selection when that codec closes. It never reuses a previous video's URLs. Ordinary playback events can start another check.
+
+On Android 11, a full-screen video can cover Cobalt's transparent window while the controls are idle. Both the watch page and a full-window transparency check must agree. A remote key restores the controls layer before Cobalt receives the original event. A missing response, captions, a menu or a smaller video keeps the UI in front.
+
+See the [Shield measurements](../../README.md#single-player-offline-measurements). To measure a run, save successive `dumpsys SurfaceFlinger --latency "layer name"` dumps of the video layer before its history wraps. Use monotonic nanoseconds from the beginning and end of playback to exclude unrelated frames. Add `--pq-clear` only when the first sample is the confirmed black PQ buffer. The tool reports missing history separately from extended frame intervals.
+
+```sh
+python3 tests/cadence.py --start-ns "$START_NS" --end-ns "$END_NS" samples/*.txt
+```
 
 ## Offline checks
 
-* From `tizen-build`, run `node --test direct/tests/webm.test.cjs` to check
+* From `direct/tests`, run `python3 -m unittest test_cadence` to verify timestamp deduplication, coverage gaps and startup accounting.
+
+* From `tizen-build`, run `node --test qualityTabs.test.cjs direct/tests/*.test.cjs` to check
   type negotiation, rollback, encryption and the original browser methods.
 
 * Run `python3 direct/tests/check_stage.py PATH_TO_SRC` on a verified 2.0.3
@@ -35,5 +42,5 @@ It leaves real audio, YouTube selection and panel output unverified.
   `DIRECT_TEST_CP` set to the player's absolute debug unit test runtime
   classpath including compiled player classes, Mockito, JUnit and Robolectric,
   and `DIRECT_ROBOLECTRIC_JARS` set to the API 34 instrumented jar directory.
-  The protocol test uses the real companion endpoint with an empty stream.
+  The protocol test uses the private decoder endpoint with an empty stream.
   It exercises the Binder messages in-process without decoding video.

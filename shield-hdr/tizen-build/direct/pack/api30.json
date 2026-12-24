@@ -1,0 +1,31 @@
+{
+  "identifier": "app.hdrtube:api30:1.0.0",
+  "required_compilation_api_level": 30,
+  "synthesized_library_classes_package_prefix": "j$/",
+  "support_all_callbacks_from_library": true,
+  "shrinker_config": "",
+  "configuration_format_version": 200,
+  "common_flags": [],
+  "program_flags": [
+    {
+      "api_level_below_or_equal": 32,
+      "static_retarget": {
+        "l$String n$URLDecoder#decode(l$String, c$Charset)": "l$String h$Api30#decode(l$String, c$Charset)"
+      }
+    },
+    {
+      "api_level_below_or_equal": 30,
+      "non_emulated_virtual_retarget": {
+        "int m$BigInteger#intValueExact()": "int h$Api30#intValueExact(m$BigInteger)"
+      }
+    }
+  ],
+  "library_flags": [],
+  "package_map": {
+    "java.net": "n$",
+    "java.math": "m$",
+    "java.lang": "l$",
+    "java.nio.charset": "c$",
+    "app.hdrtube.platform": "h$"
+  }
+}

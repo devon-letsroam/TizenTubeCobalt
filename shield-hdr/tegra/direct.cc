@@ -115,7 +115,7 @@ VkResult DirectPQ::open(VkInstance inst, VkPhysicalDevice gpu, VkDevice dev, VkQ
     if (!hdr && !standard) return fail("RGB10A2 format",VK_ERROR_FORMAT_NOT_SUPPORTED);
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface=surface;
-    ci.minImageCount=std::max(caps.minImageCount,5u);
+    ci.minImageCount=std::max(caps.minImageCount,4u);
     if (caps.maxImageCount) ci.minImageCount=std::min(ci.minImageCount,caps.maxImageCount);
     ci.imageFormat=format;
     ci.imageColorSpace=hdr?VK_COLOR_SPACE_HDR10_ST2084_EXT:VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -160,11 +160,16 @@ VkResult DirectPQ::open(VkInstance inst, VkPhysicalDevice gpu, VkDevice dev, VkQ
 #undef TRY
 }
 
-VkResult DirectPQ::begin(VkCommandBuffer cmd, uint32_t slot) {
+VkResult DirectPQ::begin(VkCommandBuffer cmd, uint32_t slot, uint64_t timeoutNs) {
     if (!chain || acquired || slot>=available.size()) return VK_ERROR_INITIALIZATION_FAILED;
-    needsAcquireWait=!retained;
-    if (!retained) {
-        VkResult r=vkAcquireNextImageKHR(device,chain,100000000ull,available[slot],VK_NULL_HANDLE,&index);
+    if (retained) {
+        // The last draw was skipped, so no present consumed its signal.
+        // Wait on it in this overwrite instead of waiting on the CPU.
+        // This slot's previous fence has completed. Its acquire semaphore
+        // is idle and becomes the distinct signal for this new draw.
+        std::swap(available[slot],images[index].done);
+    } else {
+        VkResult r=vkAcquireNextImageKHR(device,chain,timeoutNs,available[slot],VK_NULL_HANDLE,&index);
         if (r!=VK_SUCCESS && r!=VK_SUBOPTIMAL_KHR) return r;
     }
     retained=false;
@@ -201,29 +206,18 @@ void DirectPQ::end(VkCommandBuffer cmd, VkBuffer testCopy) {
 
 void DirectPQ::sync(VkSubmitInfo& submit) {
     assert(acquired && !submit.waitSemaphoreCount && !submit.signalSemaphoreCount);
-    if (needsAcquireWait) {
-        submit.waitSemaphoreCount=1;
-        submit.pWaitSemaphores=&available[activeSlot];
-        submit.pWaitDstStageMask=&waitAt;
-    }
+    submit.waitSemaphoreCount=1;
+    submit.pWaitSemaphores=&available[activeSlot];
+    submit.pWaitDstStageMask=&waitAt;
     submit.signalSemaphoreCount=1;
     submit.pSignalSemaphores=&images[index].done;
 }
 
 VkResult DirectPQ::discard(VkFence draw) {
     if (!acquired || !chain || !draw) return VK_ERROR_INITIALIZATION_FAILED;
-    // There will be no queuePresent wait on this image. A wait-only submit
-    // followed by re-signalling the same binary semaphore can stall Tegra's
-    // Android sync fence. Retire only this draw and give the retained image
-    // a fresh semaphore before its next complete overwrite.
-    VkResult result=vkWaitForFences(device,1,&draw,VK_TRUE,350000000ull);
-    if (result!=VK_SUCCESS) return result;
-    VkSemaphore next{};
-    VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    result=vkCreateSemaphore(device,&sem,nullptr,&next);
-    if (result!=VK_SUCCESS) return result;
-    vkDestroySemaphore(device,images[index].done,nullptr);
-    images[index].done=next;
+    // Retain both the image and its pending render signal. The next real
+    // draw consumes that signal at COLOR_ATTACHMENT_OUTPUT. No wait-only
+    // submit, semaphore allocation, or wait on the display thread.
     acquired=false;
     retained=true;
     return VK_SUCCESS;
@@ -276,6 +270,6 @@ void DirectPQ::close() {
     chain={};
     surface={};
     device={};
-    acquired=retained=needsAcquireWait=false;
+    acquired=retained=false;
     presentId=0;
 }

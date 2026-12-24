@@ -12,6 +12,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
@@ -22,21 +23,25 @@ import android.util.Log;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.chromium.base.ContextUtils;
 
 /** Optional clear-only decoder. All timing, audio and control decisions stay inside Cobalt. */
 public final class ShieldDirect extends Binder implements IBinder.DeathRecipient {
     private static final String NAME = "app.hdrtube.vp9.v1";
-    private static final String PACKAGE = "app.hdrtube.local4k";
     private static final String HOST = "io.gh.reisxd.tizentube.cobalt.hdr";
-    private static final String PROBE = PACKAGE + ".probe";
+    private static final String PROBE = HOST + ".decoder";
+    private static final String PROVIDER = "app.hdrtube.yt.ShieldDecoderProvider";
     private static final String VP9 = "video/x-vnd.on2.vp9";
     private static final String TAG = "ShieldHDR";
     private static final Uri URI = Uri.parse("content://" + PROBE);
     private static final int SLOTS = 8, BYTES = 4 * 1024 * 1024;
+    private static final int MAX_PICTURES = 12; // Cobalt's maximum cached video frames
     private static final int START = 1, QUEUE = 2, RELEASE = 3, FLUSH = 4, CLOSE = 5;
-    private static final int INPUT = 1, FORMAT = 2, OUTPUT = 3, ERROR = 4, PRESENTED = 5;
+    private static final int INPUT = 1, FORMAT = 2, OUTPUT = 3, ERROR = 4, PRESENTED = 5, DETACHED = 6;
     private static final int OK = 0, FAILED = 10;
     // The host reads only this snapshot through a standard Java interface.
     // A stock build has no dependency on this optional decoder.
@@ -56,10 +61,27 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
     private static final AtomicInteger active = new AtomicInteger();
     public static boolean isActive() { return active.get() > 0; }
     private static final AtomicInteger presenting = new AtomicInteger();
+    // Only while a single-player handoff is waiting. Runs once on the codec
+    // callback thread and only posts to main, never performs UI work here.
+    static final AtomicReference<Runnable> pictureReady = new AtomicReference<>();
+    // Native PQ can start without an indexed handoff. A surface can also
+    // switch back to SDR between status checks. Notify on edges only.
+    private static final AtomicReference<Runnable> pictureChanged = new AtomicReference<>();
+    public static void observePictures(Runnable observer, boolean enable) {
+        if (enable) pictureChanged.set(observer);
+        else pictureChanged.compareAndSet(observer, null);
+    }
+    private static void notifyPictureChange() {
+        Runnable update = pictureChanged.get();
+        if (update != null) update.run(); // Only posts to main.
+    }
+    static volatile long firstQueueNs;
     private boolean picture;
     public static boolean hasPicture() { return presenting.get() > 0; }
     private void resetPicture() {
-        if (picture) { presenting.decrementAndGet(); picture = false; }
+        if (!picture) return;
+        picture = false;
+        if (presenting.decrementAndGet() == 0) notifyPictureChange();
     }
     static boolean named(String name) { return NAME.equals(name); }
 
@@ -68,19 +90,34 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
                 !Build.MODEL.contains("SHIELD") || !HOST.equals(ctx.getPackageName())) return -1;
         PackageManager pm = ctx.getPackageManager();
         ProviderInfo provider = pm.resolveContentProvider(PROBE, 0);
-        String permission = PACKAGE + ".PROBE";
-        if (provider == null || !PACKAGE.equals(provider.packageName) || provider.applicationInfo == null ||
-                !provider.exported || !provider.enabled || !provider.applicationInfo.enabled ||
-                !permission.equals(provider.readPermission) || !permission.equals(provider.writePermission) ||
-                ctx.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) return -1;
-        int uid = provider.applicationInfo.uid;
-        return pm.checkSignatures(android.os.Process.myUid(), uid) == PackageManager.SIGNATURE_MATCH ? uid : -1;
+        // The decoder is a private process in this APK. Never send a surface,
+        // shared buffers or a playback identifier to another application.
+        if (provider == null || !HOST.equals(provider.packageName) || provider.applicationInfo == null ||
+                provider.exported || !provider.enabled || !provider.applicationInfo.enabled ||
+                !PROVIDER.equals(provider.name) || !PROBE.equals(provider.authority) ||
+                !(HOST + ":decoder").equals(provider.processName) ||
+                provider.applicationInfo.uid != android.os.Process.myUid()) return -1;
+        return provider.applicationInfo.uid;
     }
 
     private static Bundle call(Context ctx, String method, Bundle data) throws RemoteException {
+        return call(ctx,method,"1",data);
+    }
+
+    private static Bundle call(Context ctx, String method, String arg, Bundle data) throws RemoteException {
         try (ContentProviderClient provider = ctx.getContentResolver().acquireUnstableContentProviderClient(URI)) {
-            return provider == null ? null : provider.call(method, "1", data);
+            return provider == null ? null : provider.call(method, arg, data);
         }
+    }
+
+    static Bundle tracks(Context ctx, String id, boolean shortVideo, boolean pagePq) {
+        try {
+            if (verifiedUid(ctx) < 0) return null;
+            Bundle args = new Bundle();
+            args.putBoolean("short", shortVideo);
+            args.putBoolean("pagePq", pagePq);
+            return call(ctx, "tracks", id, args);
+        } catch (RemoteException | RuntimeException unavailable) { return null; }
     }
 
     static boolean eligible(String mime, String name, int fps, int tunnel, MediaCrypto crypto,
@@ -113,7 +150,9 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             // Only this verified clear PQ codec is allowed to start shader compilation.
             // The decoder thread joins preparation before it consumes the first keyframe.
             if (screen != null && !screen.getAsBoolean()) return null;
-            MediaCodecBridge bridge = new MediaCodecBridge(nativePtr, null, NAME, -1, events, true);
+            // The platform flush barrier runs on the activity thread. This
+            // endpoint has its own ordered callback queue and generation fence.
+            MediaCodecBridge bridge = new MediaCodecBridge(nativePtr, null, NAME, -1, events, false);
             direct = new ShieldDirect(bridge, uid);
             bridge.mShieldDirect = direct;
             direct.connect(ctx, surface, color, fps);
@@ -135,13 +174,20 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
 
     private final MediaCodecBridge owner;
     private final int uid;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private HandlerThread callbacks;
+    private final CountDownLatch detached = new CountDownLatch(1);
+    private boolean awaitDetach;
+    private volatile Handler handler = new Handler(Looper.getMainLooper());
     private final ByteBuffer[] slots = new ByteBuffer[SLOTS];
     private final HashSet<Integer> outputs = new HashSet<>();
     private final Object state = new Object();
     private SharedMemory memory;
     private ByteBuffer mapping;
     private IBinder remote;
+    // The codec Binder alone doesn't keep Android from treating the active
+    // decoder as cached. Hold the provider connection for the codec lifetime.
+    // An unstable client also lets Cobalt recover from a decoder process exit.
+    private ContentProviderClient connection;
     private int generation;
     private int available;
     private boolean running, failed, closed, counted;
@@ -153,6 +199,11 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
 
     private void connect(Context ctx, Surface surface, MediaCodecBridge.ColorInfo color,
                          int fps) throws Exception {
+        // Preserve MediaCodec callback order without waiting on TV menus,
+        // navigation and JS work scheduled on Cobalt's activity thread.
+        callbacks = new HandlerThread("ShieldHDR:Codec", android.os.Process.THREAD_PRIORITY_DISPLAY);
+        callbacks.start();
+        handler = new Handler(callbacks.getLooper());
         memory = SharedMemory.create("CobaltVP9", SLOTS * BYTES);
         mapping = memory.mapReadWrite();
         if (!memory.setProtect(OsConstants.PROT_READ)) throw new IllegalStateException("Shared memory protection");
@@ -167,8 +218,13 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
         args.putParcelable("memory", memory);
         args.putParcelable("surface", surface);
         args.putInt("fps", fps);
+        args.putInt("maxPictures", MAX_PICTURES);
         // Observe a real successful queue to the surface before the host can display an HDR badge.
         args.putBoolean("frameEvents", true);
+        // Cobalt may not have requested presentation events. In that case
+        // a single confirmation after startup or a seek is sufficient.
+        args.putBoolean("firstPictureOnly", owner.mFrameRendererListener == null);
+        args.putBoolean("notifyDetached", true);
         args.putInt("colorTransfer", color.colorTransfer);
         args.putInt("colorStandard", color.colorStandard);
         args.putInt("colorRange", color.colorRange);
@@ -177,9 +233,12 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             color.hdrStaticInfo.duplicate().get(metadata);
             args.putByteArray("hdrStaticInfo", metadata);
         }
-        Bundle reply = call(ctx, "codec", args);
+        connection = ctx.getContentResolver().acquireUnstableContentProviderClient(URI);
+        if (connection == null) throw new IllegalStateException("Missing codec provider");
+        Bundle reply = connection.call("codec", "1", args);
         remote = reply == null ? null : reply.getBinder("codec");
-        if (remote == null) throw new IllegalStateException("Companion declined");
+        if (remote == null) throw new IllegalStateException("Decoder declined");
+        awaitDetach = reply.getBoolean("notifyDetached");
         remote.linkToDeath(this, 0);
     }
 
@@ -212,15 +271,17 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
     }
 
     void flush() {
-        synchronized (state) {
-            if (closed || failed || !running) throw new IllegalStateException("Inactive direct decoder");
-            running = false;
-            resetPicture();
-            available = 0;
-            outputs.clear();
-            if (!send(FLUSH, 0, 0, 0, 0, 0)) {
-                error("Companion flush failed");
-                throw new IllegalStateException("Companion flush failed");
+        synchronized (owner.mNativeBridgeLock) {
+            synchronized (state) {
+                if (closed || failed || !running) throw new IllegalStateException("Inactive direct decoder");
+                running = false;
+                resetPicture();
+                available = 0;
+                outputs.clear();
+                if (!send(FLUSH, 0, 0, 0, 0, 0)) {
+                    error("Companion flush failed");
+                    throw new IllegalStateException("Companion flush failed");
+                }
             }
         }
     }
@@ -235,9 +296,28 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
             available = 0;
             outputs.clear();
             if (remote != null) {
-                send(CLOSE, 0, 0, 0, 0, 0);
+                // Cobalt may reconnect EGL to this same Surface as soon as
+                // release returns. Wait only on the codec worker, never in
+                // a UI callback. The terminal event bypasses our state lock.
+                if (send(CLOSE, 0, 0, 0, 0, 0) && awaitDetach &&
+                        Looper.myLooper() != Looper.getMainLooper()) {
+                    try {
+                        if (!detached.await(320, TimeUnit.MILLISECONDS))
+                            Log.w(TAG, "Direct surface release timed out");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 try { remote.unlinkToDeath(this, 0); } catch (RuntimeException ignored) {}
                 remote = null;
+            }
+            if (connection != null) {
+                connection.close();
+                connection = null;
+            }
+            if (callbacks != null) {
+                callbacks.quitSafely();
+                callbacks = null;
             }
             for (int i = 0; i < slots.length; i++) slots[i] = null;
             if (mapping != null) SharedMemory.unmap(mapping);
@@ -292,7 +372,10 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
         }
     }
 
-    @Override public void binderDied() { error("VP9 companion disconnected"); }
+    @Override public void binderDied() {
+        detached.countDown();
+        error("VP9 companion disconnected");
+    }
     private void error(String message) {
         handler.post(() -> report(message));
     }
@@ -313,12 +396,19 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
     }
 
     @Override protected boolean onTransact(int code, Parcel p, Parcel reply, int flags) throws RemoteException {
-        if (code < INPUT || code > PRESENTED) return super.onTransact(code, p, reply, flags);
+        if (code < INPUT || code > DETACHED) return super.onTransact(code, p, reply, flags);
         if (Binder.getCallingUid() != uid || (flags & IBinder.FLAG_ONEWAY) == 0) return false;
         p.enforceInterface(NAME);
         if (p.dataAvail() < 4) return false;
         int epoch = p.readInt();
         int length = p.dataAvail();
+        // A unique callback Binder belongs to one codec across all seeks.
+        // The final release has no generation and carries no picture data.
+        if (code == DETACHED) {
+            if (epoch != 0 || length != 0) return false;
+            detached.countDown();
+            return true;
+        }
         if (code == INPUT && length != 4 || code == FORMAT && length != 8 ||
                 (code == OUTPUT || code == PRESENTED) && length != 16 ||
                 code == ERROR && (length < 4 || length > 4096)) return false;
@@ -340,6 +430,12 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
         return handler.post(() -> dispatch(code, epoch, index, value, pts, when, reason));
     }
 
+    // These are the decoder's actual output pairs, not a rotated size hint.
+    static boolean supportedSize(int width, int height) {
+        int shorter = Math.min(width, height);
+        return shorter >= 64 && shorter <= 2160 && Math.max(width, height) <= 3840;
+    }
+
     private void dispatch(int code, int epoch, int index, int value, long pts, long when, String reason) {
         synchronized (owner.mNativeBridgeLock) {
             if (owner.mNativeMediaCodecBridge == 0) return;
@@ -351,13 +447,17 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
                 if (closed || !running || epoch != generation) return;
                 if (code == PRESENTED && !picture) {
                     picture = true;
-                    presenting.incrementAndGet();
+                    firstQueueNs = when;
+                    boolean first = presenting.incrementAndGet() == 1;
+                    Runnable wake = pictureReady.get();
+                    if (wake != null) wake.run();
+                    if (first) notifyPictureChange();
                 }
                 if (code == INPUT) {
                     invalid = index < 0 || index >= SLOTS || owned(index);
                     if (!invalid) available |= 1 << index;
                 } else if (code == OUTPUT) {
-                    invalid = index < 0 || outputs.size() >= SLOTS ||
+                    invalid = index < 0 || outputs.size() >= MAX_PICTURES ||
                             (value != 0 && value != MediaCodec.BUFFER_FLAG_END_OF_STREAM) || !outputs.add(index);
                 }
             }
@@ -367,7 +467,7 @@ public final class ShieldDirect extends Binder implements IBinder.DeathRecipient
                     owner.mCallback.onInputBufferAvailable(null, index);
                     break;
                 case FORMAT:
-                    if (index <= 0 || value <= 0 || index > 3840 || value > 2160) {
+                    if (!supportedSize(index, value)) {
                         report("Invalid direct dimensions"); return;
                     }
                     MediaFormat f = MediaFormat.createVideoFormat(VP9, index, value);

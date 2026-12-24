@@ -39,6 +39,23 @@ private:
         if (w>4096 || h*3/2>8192) return 0;
         for (auto& bin : bins) bin.clear();
 
+        // Keep the neighborhood touched by the two half-sector
+        // sides of each 16x16 tile local. Drain whole adjacent tile
+        // pairs to preserve one filter mode per warp across stripes.
+        unsigned n=0;
+        auto drain=[&](bool last) {
+            for (auto& bin : bins) {
+                const size_t length=last ? bin.size() : bin.size() & ~size_t(1);
+                if (length+n>size_t(maxJobs)) return false;
+                if (length) std::memcpy(jobs+2*n,bin.data(),length*sizeof(Job));
+                n+=unsigned(length);
+                if (length<bin.size()) {
+                    bin.front()=bin.back();
+                    bin.resize(1);
+                } else bin.clear();
+            }
+            return true;
+        };
         for (int ss=0; ss<2; ++ss) {
             const int step=1<<ss, side=64>>ss;
             const unsigned centers=ss?0x11u:0x55u;
@@ -101,14 +118,10 @@ private:
                         if (ss) bins[mode].push_back({xy+unsigned(w/2),levels});
                     }
                 }
+                if (!seam && (y & (64-1))==0 && !drain(false)) return -1;
             }
         }
-        unsigned n=0;
-        for (auto& bin : bins) {
-            if (bin.size()+n>size_t(maxJobs)) return -1;
-            if (!bin.empty()) std::memcpy(jobs+2*n,bin.data(),bin.size()*sizeof(Job));
-            n+=bin.size();
-        }
+        if (!drain(true)) return -1;
         return int(n);
     }
 };

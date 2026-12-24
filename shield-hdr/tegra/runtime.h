@@ -18,6 +18,7 @@ void gpu_flush(void *opaque);
 void gpu_release(void *opaque,int index);
 // Render thread only. Keep the picture alive through this call.
 int gpu_open_output(void *opaque,ANativeWindow *window,float fps,const float *md);
+int gpu_prime_output(void *opaque);
 int gpu_stage(void *opaque,int index,ANativeWindow *window,float fps,const float *md);
 int gpu_finish(void *opaque,int index,int64_t deadlineNs);
 int gpu_present(void *opaque,int index,ANativeWindow *window,float fps,const float *md,

@@ -7,8 +7,8 @@
 // A complete 8x8 footprint at an 8-pixel edge intersection consists of
 // the lower four lanes of the strip above, the upper four below, and
 // the corresponding two half-strips from the left and right. It can be
-// filtered independently if both central edges are 4- or 8-tap and no inner
-// or long outer reaches into this footprint.
+// filtered before the remaining strips when three or four of these
+// half-edges have 4 or 8 taps and all external conflicts follow them.
 struct alignas(64) NarrowFilters {
     static constexpr int wordsPerSb=96;
     uint32_t* out=nullptr;
@@ -35,7 +35,8 @@ struct alignas(64) NarrowFilters {
         // A rolling pair of selected rows suffices. Once the current
         // row has been selected, retire the preceding row's masks.
         // The zero sentinel supplies the missing right neighbor.
-        uint8_t selected[2][65]{};
+        struct Selection { uint8_t first,last,left,right; };
+        Selection selected[2][65]{};
         uint32_t *cursor=out;
         for(int y=8;y<=height;y+=8) {
             int cy=(y&(side-1))*step/8;
@@ -47,12 +48,15 @@ struct alignas(64) NarrowFilters {
             // Once this cell has been selected, later columns only
             // need its saved left-edge flags. Retire while it is hot.
             auto retireCell=[&](int bx,unsigned b) {
-                unsigned a=prev[bx];
-                unsigned d=(a>>step)|((prev[bx+1]&1u)<<(8-step));
-                if(!(a|b|d))return;
+                // The previous row owns the lower vertical half and the
+                // current owns the upper. For horizontal edges join the
+                // right half of each cross to the left of its successor.
+                unsigned a=prev[bx].last, h=prev[bx].right;
+                unsigned d=(prev[bx].left>>step)|((prev[bx+1].left&1u)<<(8-step));
+                if(!(a|b|d|h))return;
                 auto *p=retire+48*bx+off+py;
                 cut(*p,a,b);
-                cut(p[8],a,d);
+                cut(p[8],h,d);
             };
             if (y<height) for(int bx=0;bx<cols;bx++) {
                 auto *sb=row+48*bx;
@@ -62,26 +66,37 @@ struct alignas(64) NarrowFilters {
                 auto *hc=sb+off+8+cy,*hp=top+off+8+py;
                 unsigned hn=y+8<height?bottom[off+8+ny]:0;
                 unsigned vi=innerV(vu|vd),vw=(vu|vd)&valid;
-                unsigned conflict=leftV|(vw>>step)|((vw|vi)<<step)|vi;
-                if(bx+1<cols) conflict|=((top[48+off+py]|sb[48+off+cy])&1u)<<(8-step);
-                unsigned h8=outer(*hc)&~(innerH(hc)|innerH(hp)|*hp|hn);
-                unsigned mask=outer(vu)&outer(vd)&~conflict&h8&((h8<<step)|leftH);
+                unsigned prior=leftV|((vw|vi)<<step)|vw;
+                // The following vertical edge, or this cell's inner
+                // vertical, is ordered after both center vertical halves.
+                // It can block only the right horizontal half. Leave that
+                // half on the strip and still fuse the three others.
+                unsigned next=(vw>>step)|vi;
+                if(cy==0 && bx+1<cols) next|=((top[48+off+py]|sb[48+off+cy])&1u)<<(8-step);
+                unsigned h8=outer(*hc)&~(innerH(hp)|*hp);
+                unsigned l=((h8<<step)|leftH)&valid, r=h8&~next;
+                unsigned u=outer(vu), v=outer(vd);
+                // At a column seam the left horizontal segment precedes
+                // one or both vertical halves. Never postpone it.
+                unsigned mask=((u&v&(l|r))|(l&r&(u|v))) & ~prior & (~1u|l);
                 leftV=((vw|vi)>>(8-step))&1u;
-                leftH=(h8>>(8-step))&1u;
-                centers[bx]=mask;
+                leftH=((h8&~(innerH(hc)|hn))>>(8-step))&1u;
+                centers[bx]={uint8_t(mask&u),uint8_t(mask&v),uint8_t(mask&l),uint8_t(mask&r)};
                 unsigned h4=(*hc>>16)&valid;
                 unsigned before=(h4<<step)|left4;
                 left4=h4>>(8-step);
-                retireCell(bx,mask);
+                retireCell(bx,mask&u);
                 if(!mask)continue;
                 unsigned v4=(vu>>16)&valid,v4b=(vd>>16)&valid;
                 unsigned code=((unsigned(y)>>3)<<9)|(ss<<18)|(bx<<(3-ss));
                 // Gather one tap bit from each byte. Multiplication
                 // places bits 0,8,16,24 in positions 28,29,30,31.
                 unsigned flags=v4|(v4b<<8)|((before&valid)<<16)|(h4<<24);
+                unsigned active=u|(v<<8)|(l<<16)|(r<<24);
                 auto edge=[&](int c) {
                     unsigned bits=(((flags>>c)&0x01010101u)*0x10204080u)>>28;
-                    return code|(c>>ss)|(bits<<20);
+                    unsigned missing=(((~active>>c)&0x01010101u)*0x10204080u)>>28;
+                    return code|(c>>ss)|(bits<<20)|(missing<<24);
                 };
                 if(mask&1u) {
                     auto xy=edge(0);

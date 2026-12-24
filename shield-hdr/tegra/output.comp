@@ -18,19 +18,19 @@ float chromaCode(vec2 uv,vec2 weight) {
 
 vec2 previewChroma(ivec2 p,int visible,ivec2 size) {
     ivec2 center=p>>1;
-    ivec2 other=clamp(center+2*(p&ivec2(1))-1,ivec2(0),ivec2(visible,size.y)/2-1);
+    ivec2 other=clamp(center+2*(p&ivec2(1))-1,ivec2(0),(ivec2(visible-1,p1-1)>>1));
     vec2 weight=0.25*vec2(notEqual(center,other))+0.5*vec2(greaterThan(center,other));
-    vec2 uv=vec2(min(center,other)+ivec2(1,size.y+1))/vec2(size.x,size.y*3/2);
-    return vec2(chromaCode(uv,weight),chromaCode(uv+vec2(0.5,0.0),weight));
+    vec2 uv=vec2(min(center,other)+ivec2(1,size.y+1))/vec2(size.x+16,size.y*3/2);
+    return vec2(chromaCode(uv+vec2(8.0/(size.x+16),0.0),weight),chromaCode(uv+vec2(0.5,0.0),weight));
 }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= p0 || p.y >= height) return;
+    if (p.x >= p0 || p.y >= p1) return;
 
     // R16_UNORM exposes the low 10 bits as code / 65535. Luma is 1:1.
-    float y = texelFetch(src, p, 0).r;
-    if (p0!=width || p0<640) {
+    float y = texelFetch(src, p+ivec2(8,0), 0).r;
+    if (p0!=width || p1!=height || p0<640) {
         float Y=(round(y*65535.0)-64.0)/876.0;
         vec2 C=(previewChroma(p,p0,ivec2(width,height))-512.0)/896.0;
         vec3 rgb=vec3(Y+1.4746*C.y,Y-0.16455*C.x-0.57135*C.y,Y+1.8814*C.x);
@@ -41,8 +41,8 @@ void main() {
     // normalizing, so bilinear filtering cannot cross the Y/U or U/V seams.
     vec2 size = vec2(width, height);
     vec2 c = clamp(vec2(p) * 0.5 + 0.25, vec2(0.5), size * 0.5 - 0.5);
-    vec2 uv = (c + vec2(0.0, size.y)) / (size * vec2(1.0, 1.5));
-    float u = textureLod(src, uv, 0.0).r;
+    vec2 uv = (c + vec2(0.0, size.y)) / vec2(size.x+16.0,size.y*1.5);
+    float u = textureLod(src, uv+vec2(8.0/(size.x+16.0),0.0), 0.0).r;
     float v = textureLod(src, uv + vec2(0.5, 0.0), 0.0).r;
 
     // Match the limited-range BT.2020 PQ branch of Shaders.FRAGMENT.

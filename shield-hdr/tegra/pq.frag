@@ -4,25 +4,16 @@ layout(binding=5) uniform sampler2D src;
 layout(location=0) out vec4 color;
 // The viewport is cropped to the visible frame. Chroma interpolation
 // must clamp there too, before normalization by the padded texture size.
-layout(constant_id=0) const int visibleWidth=0;
-layout(constant_id=1) const float scaleX=0.5/3840.0;
-layout(constant_id=2) const float scaleY=1.0/6480.0;
-layout(constant_id=3) const float lastX=3839.0;
-layout(constant_id=4) const float lastY=2159.0;
+layout(constant_id=0) const float scaleX=0.5/3840.0;
+layout(constant_id=1) const float scaleY=1.0/6480.0;
+layout(constant_id=2) const float lastX=3839.0;
+layout(constant_id=3) const float lastY=2159.0;
 // Gather the four unfiltered 10-bit codes and mix them with exact
 // quarter-pixel weights. At the visible edge both endpoints coincide,
 // so the adjacent padding or chroma plane contributes zero weight.
 float chromaCode(vec2 uv,vec2 weight) {
     vec4 q=round(textureGather(src,uv).wzxy*65535.0);
     return mix(mix(q.x,q.y,weight.x),mix(q.z,q.w,weight.x),weight.y);
-}
-
-vec2 previewChroma(ivec2 p,int visible,ivec2 size) {
-    ivec2 center=p>>1;
-    ivec2 other=clamp(center+2*(p&ivec2(1))-1,ivec2(0),ivec2(visible,size.y)/2-1);
-    vec2 weight=0.25*vec2(notEqual(center,other))+0.5*vec2(greaterThan(center,other));
-    vec2 uv=vec2(min(center,other)+ivec2(1,size.y+1))/vec2(size.x,size.y*3/2);
-    return vec2(chromaCode(uv,weight),chromaCode(uv+vec2(0.5,0.0),weight));
 }
 
 // Only values near a half-code boundary need the exact BT.2020 NCL
@@ -63,13 +54,7 @@ vec4 toRGB10(float y,vec2 chroma) {
 
 void main() {
     ivec2 p=ivec2(gl_FragCoord.xy);
-    float y=texelFetch(src,p,0).r;
-    if (visibleWidth>0) {
-        ivec2 size=textureSize(src,0);
-        size.y=size.y*2/3;
-        color=toRGB10(y,previewChroma(p,visibleWidth,size));
-        return;
-    }
+    float y=texelFetch(src,p+ivec2(8,0),0).r;
     // Fragment centers already include the half-pixel offset. Convert
     // to normalized chroma coordinates with one precomputed affine map.
     vec2 xy=clamp(gl_FragCoord.xy,vec2(1.0),vec2(lastX,lastY));
@@ -80,6 +65,8 @@ void main() {
     vec2 base=floor(cell);
     vec2 weight=cell-base;
     vec2 uv=fma(base+1.0,vec2(scaleX,scaleY)*2.0,vec2(0.0,2.0/3.0));
-    vec2 C=vec2(chromaCode(uv,weight),chromaCode(uv+vec2(0.5,0.0),weight));
+    // Each side has eight guard samples. V begins at the physical midpoint.
+    vec2 C=vec2(chromaCode(uv+vec2(16.0*scaleX,0.0),weight),
+                chromaCode(uv+vec2(0.5,0.0),weight));
     color=toRGB10(y,C);
 }

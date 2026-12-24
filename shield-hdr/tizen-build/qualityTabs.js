@@ -12,6 +12,31 @@
   // TizenTube from splicing its own playback shortcuts into the same copy twice.
   const originals = new WeakMap();
   let requested = '', retryChoiceAt = 0, previous, watch = '';
+  let toastUntil = 0, modalUntil = 0;
+  const watchId = () =>
+    window.location?.href?.match(/(?:[?&]v=|[/]shorts[/])([a-zA-Z0-9_-]{11})(?=[&#?/]|$)/)?.[1];
+  const nativeHdr = () => watch && nativeCodec && playing === 'HDR' && preferred === 'HDR';
+
+  // TizenTube can open a SponsorBlock toast without a remote event or a
+  // change to the watch controller. Only bridge the opening interval. The
+  // normal UI and transparency checks decide when video can return on top.
+  function notePopup(action) {
+    if (!nativeHdr()) return;
+    if (action.popupType === 'TOAST' && action.popup?.overlayToastRenderer)
+      toastUntil = performance.now() + 2500;
+    if (action.popupType === 'MODAL' && action.popup?.overlaySectionRenderer)
+      modalUntil = performance.now() + 700;
+  }
+  function popupVisible() {
+    if (!toastUntil && !modalUntil) return false;
+    try {
+      if (nativeHdr() && watchId() === watch && performance.now() < Math.max(toastUntil, modalUntil))
+        return true;
+    } catch (_) { /* The document or its clock is no longer available. */ }
+    toastUntil = modalUntil = 0;
+    return false;
+  }
+
   const text = label => label?.simpleText || label?.content || label?.runs?.map(run => run.text).join('') || '';
   const selected = endpoint => {
     const a = endpoint?.signalAction;
@@ -159,6 +184,7 @@
     return rebuild(node);
   }
   function unhook() {
+    toastUntil = modalUntil = 0;
     // Never overwrite a downstream extension that wrapped us after installation.
     if (owner && wrapper && owner.resolveCommand === wrapper) owner.resolveCommand = previous;
     owner = wrapper = previous = null;
@@ -184,11 +210,16 @@
         if (wrapper !== next) return base.apply(this, arguments);
         try {
           const mode = selected(command);
-          if ((mode || command?.openPopupAction) && watch &&
-              (window.location.href.match(/(?:[?&]v=|[/]shorts[/])([a-zA-Z0-9_-]{11})(?=[&#?/]|$)/) || [])[1] !== watch) {
+          if (command?.signalAction?.signal === 'POPUP_BACK') modalUntil = 0;
+          if ((mode || command?.openPopupAction) && watch && watchId() !== watch) {
+            // A cached popup can still carry the previous picture's HDR label.
+            if (originals.has(command)) arguments[0] = originals.get(command);
             unhook();
-          } else if (mode) preferred = pending = mode;
-          else if (command?.openPopupAction) {
+          } else if (mode) {
+            preferred = pending = mode;
+            if (mode === 'SDR') toastUntil = 0;
+          } else if (command?.openPopupAction) {
+            notePopup(command.openPopupAction);
             const source = originals.get(command) || command;
             const result = decorate(source);
             if (result !== source) originals.set(result, source);
@@ -207,6 +238,7 @@
     }
   }
   window.__shieldRange = {
+    popupVisible,
     detach() {
       unhook();
       requested = pending = watch = '';
@@ -215,6 +247,7 @@
       delete window.__shieldRangeNext;
     },
     sync(preferHdr, playingHdr, loginRequired, direct, source, id) {
+      if (watch !== id || !preferHdr || playingHdr !== true || direct !== true) toastUntil = modalUntil = 0;
       watch = id || '';
       // A second WebContents poll can already be queued with the previous
       // preference. Hold the choice until the host acknowledges it. Retry a

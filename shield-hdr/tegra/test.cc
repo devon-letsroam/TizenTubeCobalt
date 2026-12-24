@@ -74,7 +74,7 @@ void inspect(const AVFrame* frame, const Options& opts, int index, void* opaque)
   const auto* y = reinterpret_cast<const uint8_t*>(gpu_readback(opaque));
   require(y, "GPU readback failed");
   const int pitch = (w + 7) & ~7;
-  const auto* u = y + 2 * pitch * h;
+  const auto* u = y + 2 * pitch * ((h + 7) & ~7);
   const uint8_t* planes[] = {y, u, u + pitch};
   const int strides[] = {2 * pitch, 2 * pitch, 2 * pitch};
 #endif
@@ -83,8 +83,8 @@ void inspect(const AVFrame* frame, const Options& opts, int index, void* opaque)
   // Match the other GPU probes' raw CRC-32C accumulator, seeded with zero.
   uint32_t crc[3]{};
   for (int c = 0; c < 3; ++c) {
-    const int rows = c ? h / 2 : h;
-    const size_t bytes = c ? w : 2 * w;
+    const int rows = c ? (h + 1) / 2 : h;
+    const size_t bytes = c ? (w + 1) & ~1 : 2 * w;
     require(planes[c] && strides[c] >= int(bytes), "invalid picture layout");
     for (int row = 0; row < rows; ++row) {
       const uint8_t* line = planes[c] + row * strides[c];

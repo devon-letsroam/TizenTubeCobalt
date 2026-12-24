@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.chromium.content_public.browser.*;
+import org.chromium.services.media_session.MediaMetadata;
 import org.chromium.url.GURL;
 import org.junit.*;
 import org.junit.runner.RunWith;
@@ -22,7 +23,9 @@ import static org.junit.Assert.*;
 public class SinglePlayerTest {
     public static class Host extends CobaltActivity {
         final Page page = new Page();
+        int resets;
         @Override public WebContents getActiveWebContents() { return page; }
+        @Override public void resetVideoSurface() { ++resets; }
     }
     static class Page implements WebContents {
         final List<String> writes = new ArrayList<>();
@@ -43,6 +46,79 @@ public class SinglePlayerTest {
     @After public void close() {
         if (player != null) player.pause();
         activity.pause().stop().destroy();
+    }
+
+    private Object field(String name) throws Exception {
+        Field f = ShieldHdr.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(player);
+    }
+
+    private boolean hinted() throws Exception {
+        Object webm = field("webm");
+        Field hint = webm.getClass().getDeclaredField("titleHasHdr");
+        hint.setAccessible(true);
+        return hint.getBoolean(webm);
+    }
+
+    @Test public void onlyARetiredHdrViewOnAnIdleMenuIsReset() throws Exception {
+        player = new ShieldHdr(host);
+        player.resume();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        Field seen = ShieldHdr.class.getDeclaredField("displayedHdr");
+        seen.setAccessible(true);
+        WebContentsObserver events = (WebContentsObserver)field("observer");
+        for (int i = 0; i < 3; i++) {
+            seen.setBoolean(player, true);
+            events.mediaStoppedPlaying();
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(61));
+            assertTrue(host.page.writes.stream().anyMatch(js -> js.contains(".atMenu")));
+            JavaScriptCallback result = host.page.callback;
+            if (i == 1) events.mediaStartedPlaying();
+            result.handleJavaScriptResult(i == 0 ? "false" : "true");
+            result.handleJavaScriptResult(i == 0 ? "false" : "true");
+            assertEquals(i == 2 ? 1 : 0, host.resets);
+        }
+    }
+
+    @Test public void sessionHintsAreLocalToCurrentPlayback() throws Exception {
+        host.getSharedPreferences("shield-video",0).edit().putBoolean("prefer-hdr",true).commit();
+        player = new ShieldHdr(host);
+        player.resume();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        MediaSessionObserver session = (MediaSessionObserver) field("media");
+        for (String marker : new String[]{"HDR","hdr10","HDR10+","Dolby Vision"}) {
+            session.mediaSessionMetadataChanged(new MediaMetadata("Demo ["+marker+"]", "", ""));
+            assertTrue(hinted());
+            session.mediaSessionMetadataChanged(new MediaMetadata("SDR", "HDR", "HDR10"));
+            assertFalse(hinted());
+        }
+        for (String other : new String[]{null, "", "SHDR", "HDR100", "HDRish"}) {
+            session.mediaSessionMetadataChanged(new MediaMetadata(other, "", ""));
+            assertFalse(hinted());
+        }
+        MediaMetadata hdr = new MediaMetadata("4K HDR", "", "");
+        session.mediaSessionMetadataChanged(hdr);
+        session.mediaSessionMetadataChanged(null);
+        assertFalse(hinted());
+        session.mediaSessionMetadataChanged(hdr);
+        ((WebContentsObserver)field("observer")).navigationEntryCommitted(null);
+        assertFalse(hinted());
+        session.mediaSessionMetadataChanged(hdr);
+        session.mediaSessionDestroyed();
+        assertNull(session.getMediaSession());
+        assertFalse(hinted());
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        MediaSessionObserver next = (MediaSessionObserver) field("media");
+        assertNotSame(session, next);
+        session.mediaSessionMetadataChanged(hdr);
+        assertFalse(hinted());
+        next.mediaSessionMetadataChanged(hdr);
+        assertTrue(hinted());
+        player.pause();
+        assertNull(next.getMediaSession());
+        next.mediaSessionMetadataChanged(hdr);
+        assertFalse(hinted());
     }
 
     @Test public void ordinaryVideoHasNoSecondPlayerOrRemoteInterception() throws Exception {

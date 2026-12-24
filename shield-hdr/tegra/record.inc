@@ -25,55 +25,127 @@ static av_always_inline int16x8_t tr_constants(int16x8_t values)
     return values;
 }
 
-// Only the low k inputs are present. For n=16, a 32-point IDCT with zero
-// odd coefficients is identical up to the output reversal.
+// The low k inputs are present (k <= n/2, 3*n/4 or n).
+// For n=16, a 32-point IDCT with zero odd coefficients is identical
+// up to the output reversal.
 static av_always_inline void tr_dct1(int16x8_t *restrict dst,
                                      const int16x8_t *restrict src, int n, int k)
 {
     int16x8_t zero = vdupq_n_s16(0);
     int16x8_t d0 = tr_constants((int16x8_t){2 * 11585, 2 * 804, 2 * 16364, 2 * 1606, 2 * 16305, -2 * 2404, 2 * 16207, 2 * 3196});
-    int16x8_t d1 = tr_constants((int16x8_t){2 * 16069, 2 * 3981, 2 * 15893, -2 * 4756, 2 * 15679, -2 * 5520, 2 * 15426, 2 * 6270});
-    int16x8_t d2 = tr_constants((int16x8_t){2 * 15137, 2 * 7005, 2 * 14811, 2 * 7723, 2 * 14449, -2 * 8423, 2 * 14053, -2 * 9102});
-    int16x8_t d3 = tr_constants((int16x8_t){2 * 13623, 2 * 9760, 2 * 13160, -2 * 10394, 2 * 12665, -2 * 11003, 2 * 12140});
     int16x8_t r0 = tr_constants((int16x8_t){6270, -15137, 15137, -6270, 3196, -16069, 16069, -3196});
     int16x8_t r1 = tr_constants((int16x8_t){13623, -9102, 9102, -13623});
-    // SQRDMULH can set the cumulative saturation flag. Clang can keep
-// even a multiply of a compile-time zero. Omit absent inputs explicitly.
+    int16x8_t t0a, t1a, t2a, t3a, t4a, t5a, t6a, t7a;
+    int16x8_t t8a, t9a, t10a, t11a, t12a, t13a, t14a, t15a;
+    int16x8_t t16a, t17a, t18a, t19a, t20a, t21a, t22a, t23a;
+    int16x8_t t24a, t25a, t26a, t27a, t28a, t29a, t30a, t31a;
+    // The first rotation pairs frequency i with 32-i. With only the
+    // lower half present, every such pair has at most one nonzero term.
+    if (k <= n/2) {
+        int16x8_t d1 = tr_constants((int16x8_t){2 * 16069, 2 * 3981, 2 * 15893, -2 * 4756, 2 * 15679, -2 * 5520, 2 * 15426, 2 * 6270});
+        int16x8_t d2 = tr_constants((int16x8_t){2 * 15137, 2 * 7005, 2 * 14811, 2 * 7723, 2 * 14449, -2 * 8423, 2 * 14053, -2 * 9102});
+        int16x8_t d3 = tr_constants((int16x8_t){2 * 13623, 2 * 9760, 2 * 13160, -2 * 10394, 2 * 12665, -2 * 11003, 2 * 12140});
+        // SQRDMULH can set the cumulative saturation flag. Clang can keep
+        // even a multiply of a compile-time zero. Omit absent inputs explicitly.
 #define TR_FIRST(i, c) \
-    (n == 16 ? (((i) & 1) || (i)/2 >= k ? zero : vqrdmulhq_n_s16(src[(i)/2], (c))) : \
-              ((i) >= k ? zero : vqrdmulhq_n_s16(src[i], (c))))
-    int16x8_t t0a = TR_FIRST(0, vgetq_lane_s16(d0, 0));
-    int16x8_t t1a = TR_FIRST(0, vgetq_lane_s16(d0, 0));
-    int16x8_t t2a = TR_FIRST(8, vgetq_lane_s16(d1, 7));
-    int16x8_t t3a = TR_FIRST(8, vgetq_lane_s16(d2, 0));
-    int16x8_t t4a = TR_FIRST(4, vgetq_lane_s16(d0, 7));
-    int16x8_t t7a = TR_FIRST(4, vgetq_lane_s16(d1, 0));
-    int16x8_t t5a = TR_FIRST(12, vgetq_lane_s16(d2, 7));
-    int16x8_t t6a = TR_FIRST(12, vgetq_lane_s16(d3, 0));
-    int16x8_t t8a = TR_FIRST(2, vgetq_lane_s16(d0, 3));
-    int16x8_t t15a = TR_FIRST(2, vgetq_lane_s16(d0, 4));
-    int16x8_t t9a = TR_FIRST(14, vgetq_lane_s16(d3, 3));
-    int16x8_t t14a = TR_FIRST(14, vgetq_lane_s16(d3, 4));
-    int16x8_t t10a = TR_FIRST(10, vgetq_lane_s16(d2, 3));
-    int16x8_t t13a = TR_FIRST(10, vgetq_lane_s16(d2, 4));
-    int16x8_t t11a = TR_FIRST(6, vgetq_lane_s16(d1, 3));
-    int16x8_t t12a = TR_FIRST(6, vgetq_lane_s16(d1, 4));
-    int16x8_t t16a = TR_FIRST(1, vgetq_lane_s16(d0, 1));
-    int16x8_t t31a = TR_FIRST(1, vgetq_lane_s16(d0, 2));
-    int16x8_t t17a = TR_FIRST(15, vgetq_lane_s16(d3, 5));
-    int16x8_t t30a = TR_FIRST(15, vgetq_lane_s16(d3, 6));
-    int16x8_t t18a = TR_FIRST(9, vgetq_lane_s16(d2, 1));
-    int16x8_t t29a = TR_FIRST(9, vgetq_lane_s16(d2, 2));
-    int16x8_t t19a = TR_FIRST(7, vgetq_lane_s16(d1, 5));
-    int16x8_t t28a = TR_FIRST(7, vgetq_lane_s16(d1, 6));
-    int16x8_t t20a = TR_FIRST(5, vgetq_lane_s16(d1, 1));
-    int16x8_t t27a = TR_FIRST(5, vgetq_lane_s16(d1, 2));
-    int16x8_t t21a = TR_FIRST(11, vgetq_lane_s16(d2, 5));
-    int16x8_t t26a = TR_FIRST(11, vgetq_lane_s16(d2, 6));
-    int16x8_t t22a = TR_FIRST(13, vgetq_lane_s16(d3, 1));
-    int16x8_t t25a = TR_FIRST(13, vgetq_lane_s16(d3, 2));
-    int16x8_t t23a = TR_FIRST(3, vgetq_lane_s16(d0, 5));
-    int16x8_t t24a = TR_FIRST(3, vgetq_lane_s16(d0, 6));
+        (n == 16 ? (((i) & 1) || (i)/2 >= k ? zero : vqrdmulhq_n_s16(src[(i)/2], (c))) : \
+                  ((i) >= k ? zero : vqrdmulhq_n_s16(src[i], (c))))
+        t0a = TR_FIRST(0, vgetq_lane_s16(d0, 0));
+        t1a = TR_FIRST(0, vgetq_lane_s16(d0, 0));
+        t2a = TR_FIRST(8, vgetq_lane_s16(d1, 7));
+        t3a = TR_FIRST(8, vgetq_lane_s16(d2, 0));
+        t4a = TR_FIRST(4, vgetq_lane_s16(d0, 7));
+        t7a = TR_FIRST(4, vgetq_lane_s16(d1, 0));
+        t5a = TR_FIRST(12, vgetq_lane_s16(d2, 7));
+        t6a = TR_FIRST(12, vgetq_lane_s16(d3, 0));
+        t8a = TR_FIRST(2, vgetq_lane_s16(d0, 3));
+        t15a = TR_FIRST(2, vgetq_lane_s16(d0, 4));
+        t9a = TR_FIRST(14, vgetq_lane_s16(d3, 3));
+        t14a = TR_FIRST(14, vgetq_lane_s16(d3, 4));
+        t10a = TR_FIRST(10, vgetq_lane_s16(d2, 3));
+        t13a = TR_FIRST(10, vgetq_lane_s16(d2, 4));
+        t11a = TR_FIRST(6, vgetq_lane_s16(d1, 3));
+        t12a = TR_FIRST(6, vgetq_lane_s16(d1, 4));
+        t16a = TR_FIRST(1, vgetq_lane_s16(d0, 1));
+        t31a = TR_FIRST(1, vgetq_lane_s16(d0, 2));
+        t17a = TR_FIRST(15, vgetq_lane_s16(d3, 5));
+        t30a = TR_FIRST(15, vgetq_lane_s16(d3, 6));
+        t18a = TR_FIRST(9, vgetq_lane_s16(d2, 1));
+        t29a = TR_FIRST(9, vgetq_lane_s16(d2, 2));
+        t19a = TR_FIRST(7, vgetq_lane_s16(d1, 5));
+        t28a = TR_FIRST(7, vgetq_lane_s16(d1, 6));
+        t20a = TR_FIRST(5, vgetq_lane_s16(d1, 1));
+        t27a = TR_FIRST(5, vgetq_lane_s16(d1, 2));
+        t21a = TR_FIRST(11, vgetq_lane_s16(d2, 5));
+        t26a = TR_FIRST(11, vgetq_lane_s16(d2, 6));
+        t22a = TR_FIRST(13, vgetq_lane_s16(d3, 1));
+        t25a = TR_FIRST(13, vgetq_lane_s16(d3, 2));
+        t23a = TR_FIRST(3, vgetq_lane_s16(d0, 5));
+        t24a = TR_FIRST(3, vgetq_lane_s16(d0, 6));
+    } else {
+        int16x8_t e0 = tr_constants((int16x8_t){1606, -16305, 16305, 12665, -10394, 10394, 7723, -14449});
+        int16x8_t e1 = tr_constants((int16x8_t){14449, 15679, -4756, 4756, 804, -16364, 16364, 12140});
+        int16x8_t e2 = tr_constants((int16x8_t){-11003, 11003, 7005, -14811, 14811, 15426, -5520, 5520});
+        int16x8_t e3 = tr_constants((int16x8_t){3981, -15893, 15893, 14053, -8423, 8423, 9760, -13160});
+        int16x8_t e4 = tr_constants((int16x8_t){13160, 16207, -2404, 2404});
+#define TR_INPUT(i) (src[n == 16 ? (i)/2 : (i)])
+        t0a = vqrdmulhq_n_s16(TR_INPUT(0) + TR_INPUT(16), vgetq_lane_s16(d0, 0));
+        t1a = vqrdmulhq_n_s16(TR_INPUT(0) - TR_INPUT(16), vgetq_lane_s16(d0, 0));
+        t5a = tr_rotate(TR_INPUT(20), vgetq_lane_s16(r1, 0), TR_INPUT(12), vgetq_lane_s16(r1, 1));
+        t6a = tr_rotate(TR_INPUT(20), vgetq_lane_s16(r1, 2), TR_INPUT(12), vgetq_lane_s16(r1, 0));
+        t9a = tr_rotate(TR_INPUT(18), vgetq_lane_s16(e0, 3), TR_INPUT(14), vgetq_lane_s16(e0, 4));
+        t14a = tr_rotate(TR_INPUT(18), vgetq_lane_s16(e0, 5), TR_INPUT(14), vgetq_lane_s16(e0, 3));
+        t10a = tr_rotate(TR_INPUT(10), vgetq_lane_s16(e0, 6), TR_INPUT(22), vgetq_lane_s16(e0, 7));
+        t13a = tr_rotate(TR_INPUT(10), vgetq_lane_s16(e1, 0), TR_INPUT(22), vgetq_lane_s16(e0, 6));
+        t17a = n == 16 ? zero : tr_rotate(TR_INPUT(17), vgetq_lane_s16(e1, 7), TR_INPUT(15), vgetq_lane_s16(e2, 0));
+        t30a = n == 16 ? zero : tr_rotate(TR_INPUT(17), vgetq_lane_s16(e2, 1), TR_INPUT(15), vgetq_lane_s16(e1, 7));
+        t18a = n == 16 ? zero : tr_rotate(TR_INPUT(9), vgetq_lane_s16(e2, 2), TR_INPUT(23), vgetq_lane_s16(e2, 3));
+        t29a = n == 16 ? zero : tr_rotate(TR_INPUT(9), vgetq_lane_s16(e2, 4), TR_INPUT(23), vgetq_lane_s16(e2, 2));
+        t21a = n == 16 ? zero : tr_rotate(TR_INPUT(21), vgetq_lane_s16(e3, 3), TR_INPUT(11), vgetq_lane_s16(e3, 4));
+        t26a = n == 16 ? zero : tr_rotate(TR_INPUT(21), vgetq_lane_s16(e3, 5), TR_INPUT(11), vgetq_lane_s16(e3, 3));
+        t22a = n == 16 ? zero : tr_rotate(TR_INPUT(13), vgetq_lane_s16(e3, 6), TR_INPUT(19), vgetq_lane_s16(e3, 7));
+        t25a = n == 16 ? zero : tr_rotate(TR_INPUT(13), vgetq_lane_s16(e4, 0), TR_INPUT(19), vgetq_lane_s16(e3, 6));
+        // For k == 3*n/4 the upper quarter is absent. These pairs
+        // alone can use the single-term rotation from the sparse case.
+        if (k == 3*n/4) {
+            int16x8_t d1 = tr_constants((int16x8_t){2 * 16069, 2 * 3981, 2 * 15893, -2 * 4756, 2 * 15679, -2 * 5520, 2 * 15426, 2 * 6270});
+            int16x8_t d2 = tr_constants((int16x8_t){2 * 15137, 2 * 7005, 2 * 14811, 2 * 7723, 2 * 14449, -2 * 8423, 2 * 14053, -2 * 9102});
+            t2a = TR_FIRST(8, vgetq_lane_s16(d1, 7));
+            t3a = TR_FIRST(8, vgetq_lane_s16(d2, 0));
+            t4a = TR_FIRST(4, vgetq_lane_s16(d0, 7));
+            t7a = TR_FIRST(4, vgetq_lane_s16(d1, 0));
+            t8a = TR_FIRST(2, vgetq_lane_s16(d0, 3));
+            t15a = TR_FIRST(2, vgetq_lane_s16(d0, 4));
+            t11a = TR_FIRST(6, vgetq_lane_s16(d1, 3));
+            t12a = TR_FIRST(6, vgetq_lane_s16(d1, 4));
+            t16a = TR_FIRST(1, vgetq_lane_s16(d0, 1));
+            t31a = TR_FIRST(1, vgetq_lane_s16(d0, 2));
+            t19a = TR_FIRST(7, vgetq_lane_s16(d1, 5));
+            t28a = TR_FIRST(7, vgetq_lane_s16(d1, 6));
+            t20a = TR_FIRST(5, vgetq_lane_s16(d1, 1));
+            t27a = TR_FIRST(5, vgetq_lane_s16(d1, 2));
+            t23a = TR_FIRST(3, vgetq_lane_s16(d0, 5));
+            t24a = TR_FIRST(3, vgetq_lane_s16(d0, 6));
+        } else {
+            t2a = tr_rotate(TR_INPUT(8), vgetq_lane_s16(r0, 0), TR_INPUT(24), vgetq_lane_s16(r0, 1));
+            t3a = tr_rotate(TR_INPUT(8), vgetq_lane_s16(r0, 2), TR_INPUT(24), vgetq_lane_s16(r0, 0));
+            t4a = tr_rotate(TR_INPUT(4), vgetq_lane_s16(r0, 4), TR_INPUT(28), vgetq_lane_s16(r0, 5));
+            t7a = tr_rotate(TR_INPUT(4), vgetq_lane_s16(r0, 6), TR_INPUT(28), vgetq_lane_s16(r0, 4));
+            t8a = tr_rotate(TR_INPUT(2), vgetq_lane_s16(e0, 0), TR_INPUT(30), vgetq_lane_s16(e0, 1));
+            t15a = tr_rotate(TR_INPUT(2), vgetq_lane_s16(e0, 2), TR_INPUT(30), vgetq_lane_s16(e0, 0));
+            t11a = tr_rotate(TR_INPUT(26), vgetq_lane_s16(e1, 1), TR_INPUT(6), vgetq_lane_s16(e1, 2));
+            t12a = tr_rotate(TR_INPUT(26), vgetq_lane_s16(e1, 3), TR_INPUT(6), vgetq_lane_s16(e1, 1));
+            t16a = n == 16 ? zero : tr_rotate(TR_INPUT(1), vgetq_lane_s16(e1, 4), TR_INPUT(31), vgetq_lane_s16(e1, 5));
+            t31a = n == 16 ? zero : tr_rotate(TR_INPUT(1), vgetq_lane_s16(e1, 6), TR_INPUT(31), vgetq_lane_s16(e1, 4));
+            t19a = n == 16 ? zero : tr_rotate(TR_INPUT(25), vgetq_lane_s16(e2, 5), TR_INPUT(7), vgetq_lane_s16(e2, 6));
+            t28a = n == 16 ? zero : tr_rotate(TR_INPUT(25), vgetq_lane_s16(e2, 7), TR_INPUT(7), vgetq_lane_s16(e2, 5));
+            t20a = n == 16 ? zero : tr_rotate(TR_INPUT(5), vgetq_lane_s16(e3, 0), TR_INPUT(27), vgetq_lane_s16(e3, 1));
+            t27a = n == 16 ? zero : tr_rotate(TR_INPUT(5), vgetq_lane_s16(e3, 2), TR_INPUT(27), vgetq_lane_s16(e3, 0));
+            t23a = n == 16 ? zero : tr_rotate(TR_INPUT(29), vgetq_lane_s16(e4, 1), TR_INPUT(3), vgetq_lane_s16(e4, 2));
+            t24a = n == 16 ? zero : tr_rotate(TR_INPUT(29), vgetq_lane_s16(e4, 3), TR_INPUT(3), vgetq_lane_s16(e4, 1));
+        }
+#undef TR_INPUT
+    }
     int16x8_t t0 = t0a + t3a;
     int16x8_t t1 = t1a + t2a;
     int16x8_t t2 = t1a - t2a;
@@ -276,7 +348,7 @@ static av_always_inline void tr_transpose(int16x8_t *restrict out, const int16x8
 }
 
 // Largest coefficient magnitude in any intermediate linear combination of
-// the two sparse 1-D transforms is below 1.42, even before Q14 rotations.
+// the two 1-D transforms is below 1.42, even before Q14 rotations.
 // Propagating an independent 0.5 error per rotation adds under 600. The
 // absolute input sum limit leaves headroom for all 16-bit intermediates.
 // Signed saturation before the sum also rejects oversized coefficients.
@@ -321,6 +393,49 @@ static av_always_inline int tr_dct2(uint16_t *restrict dst, int32_t *restrict co
     return 1 + bytes;
 }
 
+// Process each eight-column stripe as soon as the accumulated norm
+// permits it, without spilling a second temporary copy of the block.
+static av_always_inline int tr_dense2(uint16_t *restrict dst,
+                                      int32_t *restrict coeff, int n, int eob)
+{
+    // Scan positions 0..335 in a 32x32 DCT are in its upper 24x24.
+    int k = n == 32 && eob <= 336 ? 24 : n;
+    int16x8_t in[32], tmp[128], out[32];
+    uint32x4_t total = vdupq_n_u32(0);
+    for (int x = 0; x < k; x += 8) {
+        for (int y = 0; y < k; y++) {
+            const int32_t *ptr = coeff + y*n + x;
+            int16x4_t lo = vqmovn_s32(vld1q_s32(ptr));
+            int16x8_t q = vqmovn_high_s32(lo, vld1q_s32(ptr + 4));
+            total = vpadalq_u16(total, vreinterpretq_u16_s16(vabsq_s16(q)));
+            in[y] = q;
+        }
+        if (vaddvq_u32(total) > 16384) return 0;
+        tr_dct1(out, in, n, k);
+        for (int y = 0; y < n; y += 8)
+            tr_transpose(tmp + y/8*n + x, out + y, n);
+    }
+    uint16x8_t mask = vdupq_n_u16(0);
+    for (int x = 0; x < n; x += 8) {
+        tr_dct1(out, tmp + x/8*n, n, k);
+        for (int y = 0; y < n; y++) {
+            mask |= vreinterpretq_u16_s16(out[y]) + vdupq_n_u16(8224);
+            vst1_s8((int8_t *)dst + y*n + x, vrshrn_n_s16(out[y], 6));
+        }
+    }
+    // Rounded residuals fit iff -8224 <= out <= 8159. Otherwise
+    // retain all inputs for the existing wide fallback to retry.
+    if (vmaxvq_u16(mask) >= 16384) return 0;
+    memset(coeff, 0, n*n * sizeof(*coeff));
+    return 2;
+}
+
+static av_noinline int tr_dense16(uint16_t *dst, int32_t *coeff, int eob) {
+    return tr_dense2(dst, coeff, 16, eob);
+}
+static av_noinline int tr_dense32(uint16_t *dst, int32_t *coeff, int eob) {
+    return tr_dense2(dst, coeff, 32, eob);
+}
 static av_noinline int tr_dct32_low(uint16_t *dst, int32_t *coeff, int bytes) {
     return tr_dct2(dst, coeff, 32, 4, bytes);
 }
@@ -381,6 +496,8 @@ static av_noinline int tr_reduced(uint16_t *restrict dst, int32_t *restrict coef
         if (eob <= 10) return tr_dct16_low(dst, coeff, bytes);
         return tr_dct16_half(dst, coeff, bytes);
     }
+    if (bytes && tx == TX_16X16) return tr_dense16(dst, coeff, eob);
+    if (bytes && tx == TX_32X32) return tr_dense32(dst, coeff, eob);
     return 0;
 
 }
@@ -533,6 +650,16 @@ static av_noinline int tr_byte8(int8_t *restrict dst, int side,
     return tr_ac8(dst, side, coeff, 8);
 }
 
+// Every committed span is four-word aligned, including packed transforms.
+// Reserve the maximum writable size before touching any payload bytes.
+// The transform may subsequently commit less than it reserved.
+static av_always_inline uint32_t *tr_space(TrTile *t, int words)
+{
+    if (words > t->limit - t->pos && tr_grow_tile(t, words) < 0)
+        return NULL;
+    return t->input + t->pos;
+}
+
 // A motion job covers one 8x8 transform or a 2x2 group. Delay coefficient
 // clears until the whole job fits the signed-byte payload. Otherwise the
 // original wide transform can retry at the same address.
@@ -541,11 +668,9 @@ static av_noinline int tr_inter8(TrTile *t, const uint8_t *ends,
 {
     if (side == 8 ? !ends[0] : !(ends[0] | ends[4] | ends[4*cols] | ends[4*cols + 4]))
         return 0;
-    unsigned start = FFMAX(4u, ((unsigned)t->pos + 3u) & ~3u);
-    unsigned end = start + side*side/4;
-    if (t->pos < 0 || t->pos > t->limit || end > (unsigned)t->limit || end > (1u << 24))
-        return -1;
-    int8_t *dst = (int8_t *)(t->input + start);
+    int8_t *dst = (int8_t *)tr_space(t, side*side/4);
+    if (!dst) return -1;
+    unsigned start = t->pos, end = start + side*side/4;
     if (!tr_byte8(dst, side, base, ends[0])) return -1;
     if (side == 16) {
         for (int i = 1; i < 4; i++) {
@@ -570,6 +695,91 @@ static av_noinline int tr_inter8(TrTile *t, const uint8_t *ends,
     return start | (1 << 30);
 }
 
+// FFmpeg's 4-point inverse cosine and asymmetric sine transforms with
+// their original Q14 rounding. Each lane computes one independent line.
+static av_always_inline void tr_pass4(int16x4_t *restrict d, const int16x4_t *restrict s, int adst)
+{
+    if (!adst) {
+        int16x4_t a = vqrdmulh_n_s16(s[0] + s[2], 23170);
+        int16x4_t b = vqrdmulh_n_s16(s[0] - s[2], 23170);
+        int32x4_t c = vmlsl_n_s16(vmull_n_s16(s[1], 6270), s[3], 15137);
+        int32x4_t e = vmlal_n_s16(vmull_n_s16(s[1], 15137), s[3], 6270);
+        int16x4_t x = vrshrn_n_s32(c, 14), y = vrshrn_n_s32(e, 14);
+        d[0] = a + y;
+        d[1] = b + x;
+        d[2] = b - x;
+        d[3] = a - y;
+    } else {
+        int32x4_t a = vmlal_n_s16(vmull_n_s16(s[0], 5283), s[2], 15212);
+        int32x4_t b = vmlsl_n_s16(vmull_n_s16(s[0], 9929), s[2], 5283);
+        a = vmlal_n_s16(a, s[3], 9929);
+        b = vmlsl_n_s16(b, s[3], 15212);
+        int32x4_t c = vmull_n_s16(s[0] - s[2] + s[3], 13377);
+        int32x4_t e = vmull_n_s16(s[1], 13377);
+        d[0] = vrshrn_n_s32(a + e, 14);
+        d[1] = vrshrn_n_s32(b + e, 14);
+        d[2] = vrshrn_n_s32(c, 14);
+        d[3] = vrshrn_n_s32(a + b - e, 14);
+    }
+}
+
+// A 4-point basis weight is at most 15212/16384 in magnitude. Each
+// first pass adds at most one unit of rounding error per output. With
+// sum(abs(coeff)) <= 2200, the second pass is bounded by
+// (15212/16384)^2 * 2200 + 4 + 1 < 1903. The last /16 thus fits int8.
+// Saturating the test inputs rejects any coefficient outside int16.
+static av_noinline int tr_byte4(int8_t *restrict dst, int32_t *restrict coeff, int type)
+{
+    int16x8_t lo = vqmovn_high_s32(vqmovn_s32(vld1q_s32(coeff)), vld1q_s32(coeff + 4));
+    int16x8_t hi = vqmovn_high_s32(vqmovn_s32(vld1q_s32(coeff + 8)), vld1q_s32(coeff + 12));
+    uint32x4_t sum = vpaddlq_u16(vreinterpretq_u16_s16(vabsq_s16(lo)));
+    sum = vpadalq_u16(sum, vreinterpretq_u16_s16(vabsq_s16(hi)));
+    if (vaddvq_u32(sum) > 2200) return 0;
+
+    int16x4_t x[] = { vget_low_s16(lo), vget_high_s16(lo), vget_low_s16(hi), vget_high_s16(hi) };
+    int16x4_t y[4];
+    memset(coeff, 0, 16 * sizeof(*coeff));
+    tr_pass4(y, x, type == DCT_ADST || type == ADST_ADST);
+    int16x4x2_t a = vtrn_s16(y[0], y[1]), b = vtrn_s16(y[2], y[3]);
+    for (int j = 0; j < 2; ++j) {
+        int32x2x2_t z = vtrn_s32(vreinterpret_s32_s16(a.val[j]), vreinterpret_s32_s16(b.val[j]));
+        x[j] = vreinterpret_s16_s32(z.val[0]);
+        x[j + 2] = vreinterpret_s16_s32(z.val[1]);
+    }
+    tr_pass4(y, x, type == ADST_DCT || type == ADST_ADST);
+    int8x8_t first = vrshrn_n_s16(vcombine_s16(y[0], y[1]), 4);
+    vst1q_s8(dst, vrshrn_high_n_s16(first, vcombine_s16(y[2], y[3]), 4));
+    return 1;
+}
+
+// Keep the wide predictor off mapped upload memory. A centered value
+// fits a signed byte iff unsigned(value - 1920) < 256. Its low byte
+// already encodes the exact residual because the predictor is 2048.
+// The caller reserves the full width before either representation.
+static av_always_inline int tr_pack_samples(uint32_t *restrict data,
+                                            const uint16_t *restrict tmp, int count)
+{
+    uint16x8_t mask = vdupq_n_u16(0), bias = vdupq_n_u16(1920);
+    for (int i = 0; i < count; i += 16) {
+        uint16x8_t a = vld1q_u16(tmp + i), b = vld1q_u16(tmp + i + 8);
+        mask = vorrq_u16(mask, vorrq_u16(a - bias, b - bias));
+        vst1q_u8((uint8_t *)data + i, vmovn_high_u16(vmovn_u16(a), b));
+    }
+    if (vmaxvq_u16(mask) < 256) return 2;
+    memcpy(data, tmp, count * sizeof(*tmp));
+    return 1;
+}
+
+static av_noinline int tr_pack_wide(uint32_t *restrict data, int16_t *coeff,
+                                    int index, int type, int eob, int n)
+{
+    _Alignas(32) uint16_t tmp[32*32];
+    for (int i = 0; i < n*n; i += 8)
+        vst1q_u16(tmp + i, vdupq_n_u16(2048));
+    tr_wide.itxfm_add[index][type]((uint8_t *)tmp, n*2, coeff, eob);
+    return tr_pack_samples(data, tmp, n*n);
+}
+
 // A region can pack multiple small transforms into one motion command or
 // split a 32x32 transform among four 16x16 motion commands. Reserve space
 // only on the first nonempty transform. Pad the full square even at edges.
@@ -585,7 +795,9 @@ static int tr_residual(TrTile *t, VP9TileData *td, int plane, int tx, int type,
         int status = tr_inter8(t, ends + i, (int32_t *)(base + i*32), cols, side);
         if (status >= 0) return status;
     }
+    _Alignas(32) uint16_t tmp[32*32];
     int offset = 0;
+    uint32_t *data = NULL;
     for (int j = y; j < FFMIN(y + side, h); j += dim) {
         for (int i = x; i < FFMIN(x + side, w); i += dim) {
             int n = (((j >> (2 + tx)) * cols) + (i >> (2 + tx))) << (2 * tx);
@@ -593,13 +805,17 @@ static int tr_residual(TrTile *t, VP9TileData *td, int plane, int tx, int type,
             if (!eob)
                 continue;
             if (!offset) {
-                unsigned start = FFMAX(4u, ((unsigned)t->pos + 3u) & ~3u);
                 int words = side * side / 2;
-                if (t->pos < 0 || t->pos > t->limit || start + words > (unsigned)t->limit ||
-                    start + words > (1u << 24))
-                    return AVERROR(ENOSPC);
+                data = tr_space(t, words);
+                if (!data) return AVERROR(ENOSPC);
+                unsigned start = t->pos;
+                if (tx == TX_4X4 && side == 4 && !td->s->s.h.lossless &&
+                    tr_byte4((int8_t *)data, (int32_t *)(base + n * 32), type)) {
+                    t->pos = start + 4;
+                    return start | (1 << 30);
+                }
                 if (tx >= TX_16X16 && type == DCT_DCT && dim == side) {
-                    int r = tr_reduced((uint16_t *)(t->input + start), (int32_t *)(base + n * 32), tx, eob, !td->b->intra);
+                    int r = tr_reduced((uint16_t *)data, (int32_t *)(base + n * 32), tx, eob, !td->b->intra);
                     if (r < 0) return 0;
                     if (r > 0) {
                         t->pos = start + (words >> (r - 1));
@@ -607,17 +823,19 @@ static int tr_residual(TrTile *t, VP9TileData *td, int plane, int tx, int type,
                     }
                 }
                 offset = start;
-                t->pos = offset + words;
-                for (int k = 0; k < words; ++k)
-                    t->input[offset + k] = 0x08000800u;
+                for (int k = 0; k < side*side; k += 8)
+                    vst1q_u16(tmp + k, vdupq_n_u16(2048));
             }
-            int pos = offset + ((j - y) * side + i - x) / 2;
+            int pos = (j - y) * side + i - x;
             int index = tx + 4 * td->s->s.h.lossless;
-            tr_wide.itxfm_add[index][type]((uint8_t *)(t->input + pos), side * 2,
+            tr_wide.itxfm_add[index][type]((uint8_t *)(tmp + pos), side * 2,
                                             base + n * 32, eob);
         }
     }
-    return offset;
+    if (!offset) return 0;
+    int packed = tr_pack_samples(data, tmp, side*side) - 1;
+    t->pos = offset + (side*side/2 >> packed);
+    return offset | (packed << 30);
 }
 
 // Inter predictions in a tile do not depend on any other tile. Store
@@ -630,23 +848,84 @@ static av_always_inline void tr_inter(TrTile *t, int k, uint32_t a, uint32_t b, 
         tr_emit(t, k, a, b, c, d);
         return;
     }
+    if (k == 2 && ((a >> 12) & 8191) >= t->height) {
+        p = t->end[k] -= 4;
+    } else {
+        t->next[k] = p + 4;
+    }
     p[0] = a; p[1] = b; p[2] = c; p[3] = d;
-    t->next[k] = p + 4;
 }
 
-// A single-reference tile whose entire footprint is in one plane can
-// use the same precomputed gather centers and tap indices as a 32x32.
-// Only those commands enter the 4/8/16 direct spans. Keep the general
-// format for borders, compound motion, and any spill into a batch.
+// The two gather origins each need 12+13 bits. Store 7 of 8
+// phase bits above the origin. The last bit uses the aligned
+// destination x, whose low two bits are always zero even on chroma.
+static av_always_inline int tr_compound_source(int x, int y, int uv,
+                                              int left, int top, int right, int bottom,
+                                              uint32_t mv, uint32_t *word)
+{
+    int scale = uv ? 1 : 2;
+    int mx = (int16_t)mv * scale, my = (int16_t)(mv >> 16) * scale;
+    int px = mx & 15, py = my & 15;
+    int sx = x + (mx >> 4) - (px ? 3 : 0), sy = y + (my >> 4) - (py ? 3 : 0);
+    if (sx < left || sy < top || sx + (px ? 8 : 0) > right ||
+        sy + (py ? 8 : 0) > bottom)
+        return -1;
+    *word = (sx + 1) | ((sy + 1) << 12) | ((uint32_t)px << 25) | ((uint32_t)py << 29);
+    return py >> 3;
+}
+
+// A subgroup covers one 16x16 record regardless of its reference
+// count. Keep luma at the start, chroma at the end. Borders, unsupported
+// pairs and spills still use the general motion records.
 static av_always_inline void tr_pred(TrTile *t, int visible_width, int k, uint32_t a,
                                       uint32_t mv0, uint32_t mv1, uint32_t residual)
 {
-    // A complete uncropped 16x16 with two stationary references can
-    // read both frames at its output coordinates. Zero motion also
-    // retains the original command format if this direct span fills.
-    if (k==2 && !(mv0 | mv1) && ((a >> 27) & 3) != 3 && visible_width == t->width) {
+    // Direct 16x16 stationary pairs sample at the output coordinates.
+    // On cropped frames only edge blocks can require border replication.
+    if (k==2 && !(mv0 | mv1) && ((a >> 27) & 3) != 3) {
+        if (visible_width != t->width || t->visible_height != t->height) {
+            int x = a & 4095, y = (a >> 12) & 8191;
+            int uv = y >= t->height;
+            if (uv) {
+                y -= t->height;
+                if (x >= t->width / 2) x -= t->width / 2;
+            }
+            if (x + 16 > ((visible_width + uv) >> uv) ||
+                y + 16 > ((t->visible_height + uv) >> uv)) {
+                tr_emit(t, k, a, 0, 0, residual);
+                return;
+            }
+        }
         tr_inter(t, k, a, 0, 0, residual);
         return;
+    }
+    // Consume space in the corresponding mapped span only
+    // when both references fit. Borders and spill keep the original
+    // commands so their per-sample edge replication stays unchanged.
+    // Only the forward 0/1 versus backward 2 reference pairs enter
+    // this shader. Other valid reference orders retain the general path.
+    if ((k == 1 || k == 2) && ((a >> 26) & 7) == 4 && t->next[k] < t->end[k]) {
+        int x = a & 4095, y = (a >> 12) & 8191;
+        int uv = y >= t->height;
+        int left = uv && x >= t->width / 2 ? t->width / 2 : 0, top = uv ? t->height : 0;
+        int size = 4 << k;
+        int right = left + (visible_width >> uv) - size;
+        int bottom = top + (t->visible_height >> uv) - size;
+        uint32_t src0, src1;
+        int hi0 = tr_compound_source(x, y, uv, left, top, right, bottom, mv0, &src0);
+        int hi1 = tr_compound_source(x, y, uv, left, top, right, bottom, mv1, &src1);
+        if ((hi0 | hi1) >= 0) {
+            uint32_t *p;
+            if (k == 2 && !uv) {
+                p = t->next[k];
+                t->next[k] += 4;
+            } else {
+                p = t->end[k] -= 4;
+            }
+            p[0] = a | hi0 | (hi1 << 1);
+            p[1] = src0; p[2] = src1; p[3] = residual;
+            return;
+        }
     }
     if (t->next[k] < t->end[k] && ((a >> 27) & 3) == 3) {
         int x = a & 4095, y = (a >> 12) & 8191;
@@ -659,7 +938,7 @@ static av_always_inline void tr_pred(TrTile *t, int visible_width, int k, uint32
         int size = 4 << k;
         if (sx >= left && sy >= top &&
             sx + size + (px ? 8 : 0) <= left + (visible_width >> uv) &&
-            sy + size + (py ? 8 : 0) <= top + (t->height >> uv)) {
+            sy + size + (py ? 8 : 0) <= top + (t->visible_height >> uv)) {
             int kernel = a >> 29;
             mv0 = (sx + 1) | ((sy + 1) << 16);
             mv1 = (px ? 2 * (kernel * 16 + px) : 0) |
@@ -669,6 +948,62 @@ static av_always_inline void tr_pred(TrTile *t, int visible_width, int k, uint32
         }
     }
     tr_emit(t, k, a, mv0, mv1, residual);
+}
+
+// Whole 16/32 inter DCTs whose nonzero coefficients lie on one axis.
+// The default scan starts 0, 1, n, 2, n+1, 2*n, 3 for both sizes.
+// For EOB 2,4,7 the last coefficient is on the first row, and for
+// EOB 3,6 on the first column. Reject any off-axis terms. A single
+// Q14 DC rotation replaces the other pass. Keep both rounding steps.
+static av_always_inline int tr_axis(uint32_t *dst, int32_t *coeff, int n, int eob)
+{
+    int row = eob == 2 || eob == 4 || eob == 7;
+    int32x4_t input;
+    if (row) {
+        if (coeff[n] || coeff[n + 1] || coeff[2*n]) return 0;
+        input = vld1q_s32(coeff);
+    } else {
+        if ((eob != 3 && eob != 6) || coeff[1] || coeff[2] || coeff[n + 1]) return 0;
+        input = (int32x4_t){coeff[0], coeff[n], coeff[2*n], 0};
+    }
+    int16x4_t c = vqmovn_s32(input);
+    // The same signed-byte bound as tr_dct2. Saturated inputs,
+    // including -32768, are rejected before consuming coefficients.
+    if (vaddlv_u16(vreinterpret_u16_s16(vabs_s16(c))) > 7168) return 0;
+    if (row) {
+        c = vqrdmulh_n_s16(c, 2 * 11585);
+        vst1q_s32(coeff, vdupq_n_s32(0));
+    } else {
+        coeff[0] = coeff[n] = coeff[2*n] = 0;
+    }
+    int16x8_t in[4] = {vdupq_lane_s16(c, 0), vdupq_lane_s16(c, 1),
+                       vdupq_lane_s16(c, 2), vdupq_lane_s16(c, 3)};
+    int16x8_t out[32];
+    tr_dct1(out, in, n, 4);
+    for (int y = 0; y < n; y += 8) {
+        // Collect one of the eight identical output lanes.
+        int32x4_t p0 = vreinterpretq_s32_s16(vzip1q_s16(out[y], out[y+1]));
+        int32x4_t p1 = vreinterpretq_s32_s16(vzip1q_s16(out[y+2], out[y+3]));
+        int32x4_t p2 = vreinterpretq_s32_s16(vzip1q_s16(out[y+4], out[y+5]));
+        int32x4_t p3 = vreinterpretq_s32_s16(vzip1q_s16(out[y+6], out[y+7]));
+        int64x2_t a = vreinterpretq_s64_s32(vzip1q_s32(p0, p1));
+        int64x2_t b = vreinterpretq_s64_s32(vzip1q_s32(p2, p3));
+        int16x8_t v = vreinterpretq_s16_s64(vzip1q_s64(a, b));
+        if (!row) v = vqrdmulhq_n_s16(v, 2 * 11585);
+        vst1_s8((int8_t *)dst + y, vrshrn_n_s16(v, 6));
+    }
+    // Signed-byte pitches 1 and 2 are otherwise impossible. Pitch
+    // zero stays reserved for the original DC table.
+    return row ? 1 : 2;
+}
+
+static av_noinline int tr_axis16(uint32_t *dst, int32_t *coeff, int eob)
+{
+    return tr_axis(dst, coeff, 16, eob);
+}
+static av_noinline int tr_axis32(uint32_t *dst, int32_t *coeff, int eob)
+{
+    return tr_axis(dst, coeff, 32, eob);
 }
 
 // Common inter case. All partitions share one (or one pair of) motion
@@ -694,7 +1029,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
         int left = p == 2 ? t->width / 2 : 0, top = uv ? t->height : 0;
         if (sx >= left && sy >= top &&
             sx + w + (px ? 8 : 0) <= left + (td->s->w >> uv) &&
-            sy + h + (py ? 8 : 0) <= top + (t->height >> uv)) {
+            sy + h + (py ? 8 : 0) <= top + (t->visible_height >> uv)) {
             int kernel = origin >> 29;
             source = (sx + 1) | ((sy + 1) << 16);
             phases = (px ? 2 * (kernel * 16 + px) : 0) |
@@ -725,7 +1060,7 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
             uint32_t a = origin + (y << 12) + x;
             int eob = AV_RN16A(ends + idx);
             uint32_t payload = 0;
-            int dx = 0;
+            int dx = 0, dy = 0;
             // A whole inter transform containing only DC needs a single
             // repeated signed-byte row. No new upload and no shader branch.
             if (eob == 1) {
@@ -739,23 +1074,31 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
                 }
             }
             if (eob) {
-                unsigned start = t->pos;
                 int words = n*n/2;
-                if (start > (1u << 24) - words || start + words > t->limit)
-                    return AVERROR(ENOSPC);
-                uint32_t *data = t->input + start;
+                uint32_t *data = tr_space(t, words);
+                if (!data) return AVERROR(ENOSPC);
+                unsigned start = t->pos;
                 int16_t *coeff = base + idx * 32;
-                int r = tr_reduced((uint16_t *)data, (int32_t *)coeff, tx, eob, 1);
-                if (!r) {
-                    for (int i = 0; i < words; i++) data[i] = 0x08000800u;
-                    tr_wide.itxfm_add[tx][DCT_DCT]((uint8_t *)data, n*2, coeff, eob);
-                    r = 1;
+                int axis = 0;
+                if (eob >= 2 && eob <= 7) {
+                    axis = n == 32 ? tr_axis32(data, (int32_t *)coeff, eob)
+                                   : tr_axis16(data, (int32_t *)coeff, eob);
                 }
-                if (r > 0) {
-                    int packed = r - 1;
-                    t->pos = start + (words >> packed);
-                    dx = 8 >> packed;
-                    payload = start | (n << 24) | ((uint32_t)packed << 31);
+                if (axis) {
+                    t->pos = start + n/4;
+                    dx = axis == 2 ? 4 : 0;
+                    dy = axis == 1 ? 4 : 0;
+                    payload = start | ((0x80u + axis) << 24);
+                } else {
+                    int r = tr_reduced((uint16_t *)data, (int32_t *)coeff, tx, eob, 1);
+                    if (!r) r = tr_pack_wide(data, coeff, tx, DCT_DCT, eob, n);
+                    if (r > 0) {
+                        int packed = r - 1;
+                        t->pos = start + (words >> packed);
+                        dx = 8 >> packed;
+                        dy = 32 * dx;
+                        payload = start | (n << 24) | ((uint32_t)packed << 31);
+                    }
                 }
             }
             if (big) {
@@ -765,21 +1108,65 @@ static av_always_inline int tr_full(TrTile *t, VP9TileData *td, int p,
             tr_pred(t, td->s->w, 2, a, mv0, mv1, payload);
             if (n == 32) {
                 tr_pred(t, td->s->w, 2, a + 16, mv0, mv1, payload + dx);
-                tr_pred(t, td->s->w, 2, a + (16 << 12), mv0, mv1, payload + 32*dx);
-                tr_pred(t, td->s->w, 2, a + (16 << 12) + 16, mv0, mv1, payload + 33*dx);
+                tr_pred(t, td->s->w, 2, a + (16 << 12), mv0, mv1, payload + dy);
+                tr_pred(t, td->s->w, 2, a + (16 << 12) + 16, mv0, mv1, payload + dx + dy);
             }
         }
     }
     return 0;
 }
 
-// Skipped square blocks have one motion vector, no residual, and one
-// output command per plane. Both chroma planes share the same footprint.
+// Use the same inline DC payload in the square and general paths.
+// A zero return leaves the coefficients intact for the full transform.
+static av_always_inline int tr_short_dc(VP9TileData *td, int p, int tx, uint32_t *payload)
+{
+    int eob = p ? td->uveob[p-1][0] : td->eob[0];
+    if (eob > 1) return 0;
+    int32_t *coeff = (int32_t *)(p ? td->uvblock[p-1] : td->block);
+    int dc = eob ? tr_dc(*coeff, 4 + tx) : 0;
+    if ((unsigned)(dc + 128) >= 256) return 0;
+    if (eob) *coeff = 0;
+    *payload = dc ? 0x80000000u | (TR_DC_BASE + 4 * (uint8_t)dc) : 0;
+    return 1;
+}
+
+// One prediction command per plane. Use the ordinary residual encoder
+// in Y,U,V order. This path only handles transforms up to 8x8.
+static av_noinline int tr_square_residual(TrTile *t, VP9TileData *td, int k, uint32_t *payload)
+{
+    for (int p = 0; p < 3; ++p) {
+        int tx = p ? td->b->uvtx : td->b->tx;
+        int side = (p ? 4 : 8) << k;
+        if (side == (4 << tx) && tr_short_dc(td, p, tx, &payload[p])) continue;
+        int r = tr_residual(t, td, p, tx, DCT_DCT, 0, 0, side, side, side);
+        if (r < 0) return r;
+        payload[p] = r ? (r & 0xffffff) | (side << 24) | ((uint32_t)(r >> 30) << 31) : 0;
+    }
+    return 0;
+}
+
+// Store matching single-reference U and V predictions in one warp.
+// Each local destination coordinate is a multiple of four below 1920.
+// A U source needs eleven x bits and thirteen absolute y bits, leaving
+// room for both seven-bit phase indices and two full residual addresses.
+static av_always_inline void tr_chroma_pair(TrTile *t, uint32_t dst, uint32_t src,
+                                            uint32_t phase, uint32_t u, uint32_t v)
+{
+    unsigned x = dst & 4095u, y = ((dst >> 12) & 8191u) - t->height;
+    uint32_t *q = t->end[2] -= 4;
+    q[0] = (x >> 2) | ((y >> 2) << 9) | ((phase & 0x7f00u) << 10) |
+           (dst & (3u << 25)) | (1u << 27);
+    q[1] = (src & 2047u) | ((src >> 16) << 11) | ((phase & 127u) << 24);
+    q[2] = u;
+    q[3] = v;
+}
+
+// Both chroma planes share the same footprint on square inter blocks.
 // The luma footprint lies inside twice that chroma footprint. Per axis,
 // an integral chroma motion doubles exactly. For fractional chroma the
 // luma start is 3, 4 or 7 samples after twice the chroma start and its
 // added halo is at most 8 samples, within the doubled 16-sample halo.
-static av_always_inline int tr_skip_square(TrTile *t, const VP9TileData *td, uint32_t flags)
+static av_always_inline int tr_square(TrTile *t, VP9TileData *td, uint32_t flags, int residual)
 {
     const VP9Block *b = td->b;
     const VP9Context *s = td->s;
@@ -794,7 +1181,7 @@ static av_always_inline int tr_skip_square(TrTile *t, const VP9TileData *td, uin
     int sx = x + (mx >> 4) - (px ? 3 : 0);
     int sy = y + (my >> 4) - (py ? 3 : 0);
     if (sx < 0 || sy < 0 || sx + n + (px ? 8 : 0) > (s->w >> 1) ||
-        sy + n + (py ? 8 : 0) > (t->height >> 1))
+        sy + n + (py ? 8 : 0) > (t->visible_height >> 1))
         return 0;
     int lx = 2*x + (mx >> 3) - ((px & 7) ? 3 : 0);
     int ly = 2*y + (my >> 3) - ((py & 7) ? 3 : 0);
@@ -807,12 +1194,75 @@ static av_always_inline int tr_skip_square(TrTile *t, const VP9TileData *td, uin
     uint32_t udst = flags | ((y + t->height) << 12) | x;
     uint32_t usrc = (sx + 1) | ((sy + t->height + 1) << 16);
     unsigned offset = t->width >> 1;
-    uint32_t *uv = t->next[k], *luma = t->next[k+1];
-    luma[0] = ydst; luma[1] = ysrc; luma[2] = lp; luma[3] = 0;
-    uv[0] = udst; uv[1] = usrc; uv[2] = cp; uv[3] = 0;
-    uv[4] = udst + offset; uv[5] = usrc + offset; uv[6] = cp; uv[7] = 0;
-    t->next[k] = uv + 8;
+    uint32_t *uv = k == 2 ? t->end[k] - 8 : t->next[k], *luma = t->next[k+1];
+    // All eligibility and capacity checks precede the first transform.
+    // Once it clears coefficients an allocation error must propagate.
+    uint32_t payload[3] = {0};
+    if (residual) {
+        int status = tr_square_residual(t, td, k, payload);
+        if (status < 0) return status;
+    }
+    luma[0] = ydst; luma[1] = ysrc; luma[2] = lp; luma[3] = payload[0];
+    // Two chroma blocks fit one 32-lane job. Keep it beside neighboring
+    // 16x16 chroma commands. The spare tag 1 is never used by a direct
+    // moving pair, and stationary 16x16 pairs have source zero.
+    if (k == 1 && t->end[2] - luma >= 8) {
+        tr_chroma_pair(t, udst, usrc, cp, payload[1], payload[2]);
+        t->next[2] = luma + 4;
+        return 1;
+    }
+    uv[0] = udst; uv[1] = usrc; uv[2] = cp; uv[3] = payload[1];
+    uv[4] = udst + offset; uv[5] = usrc + offset; uv[6] = cp; uv[7] = payload[2];
+    if (k == 2) t->end[k] = uv;
+    else t->next[k] = uv + 8;
     t->next[k+1] = luma + 4;
+    return 1;
+}
+
+// A skipped whole inter block has no coefficients to decode. Fold the
+// context widths and loop-filter masks for the two common square sizes.
+// All cropped, scaled, compound and smaller-transform cases fall through.
+static av_always_inline int tr_skipped(VP9TileData *td, VP9Filter *lflvl)
+{
+    const VP9Block *b = td->b;
+    const VP9Context *s = td->s;
+    int small = b->bs == BS_8x8;
+    if (b->tx != (small ? TX_8X8 : TX_16X16) ||
+        s->mvscale[b->ref[0]][0] || b->filter > FILTER_BILINEAR) return 0;
+    uint32_t flags = (b->ref[0] << 25) | (3 << 27) | ((uint32_t)b->filter << 29);
+    if (!tr_square(tr_current, td, flags, 0)) return 0;
+    int row = td->row, col = td->col, row7 = td->row7, col7 = td->col7;
+    if (small) {
+        AV_ZERO16(&TR_ABOVE(td)->above_y_nnz_ctx[col * 2]);
+        TR_ABOVE(td)->above_uv_nnz_ctx[0][col] = 0;
+        TR_ABOVE(td)->above_uv_nnz_ctx[1][col] = 0;
+        AV_ZERO16(&td->left_y_nnz_ctx[row7 * 2]);
+        td->left_uv_nnz_ctx[0][row7] = 0;
+        td->left_uv_nnz_ctx[1][row7] = 0;
+    } else {
+        AV_ZERO32(&TR_ABOVE(td)->above_y_nnz_ctx[col * 2]);
+        AV_ZERO16(&TR_ABOVE(td)->above_uv_nnz_ctx[0][col]);
+        AV_ZERO16(&TR_ABOVE(td)->above_uv_nnz_ctx[1][col]);
+        AV_ZERO32(&td->left_y_nnz_ctx[row7 * 2]);
+        AV_ZERO16(&td->left_uv_nnz_ctx[0][row7]);
+        AV_ZERO16(&td->left_uv_nnz_ctx[1][row7]);
+    }
+    if (!s->s.h.filter.level) return 1;
+    int lvl = s->s.h.segmentation.feat[b->seg_id].lflvl[b->ref[0] + 1][b->mode[3] != ZEROMV];
+    if (lvl > 0) {
+        if (small) {
+            lflvl->level[row7 * 8 + col7] = lvl;
+            mask_edges(lflvl->mask[0], 0, 0, row7, col7, 1, 1, 0, 0, TX_8X8, 1);
+            mask_edges(lflvl->mask[1], 1, 1, row7, col7, 1, 1,
+                       s->cols & 1 && col + 1 == s->cols ? s->cols & 7 : 0,
+                       s->rows & 1 && row + 1 == s->rows ? s->rows & 7 : 0,
+                       TX_4X4, 1);
+        } else {
+            setctx_2d(&lflvl->level[row7 * 8 + col7], 2, 2, 8, lvl);
+            mask_edges(lflvl->mask[0], 0, 0, row7, col7, 2, 2, 0, 0, TX_16X16, 1);
+            mask_edges(lflvl->mask[1], 1, 1, row7, col7, 2, 2, 0, 0, TX_8X8, 1);
+        }
+    }
     return 1;
 }
 
@@ -825,33 +1275,43 @@ static av_always_inline int tr_intra_residual(TrTile *t, VP9TileData *td, int p,
     const uint8_t *ends = p ? td->uveob[p-1] : td->eob;
     int eob = tx > TX_8X8 ? AV_RN16A(ends + idx) : ends[idx];
     if (!eob) return 0;
-    unsigned start = FFMAX(4u, ((unsigned)t->pos + 3u) & ~3u);
-    int side = 4 << tx;
-    unsigned end = start + side*side/2;
-    if (t->pos < 0 || t->pos > t->limit || end > (unsigned)t->limit || end > (1u << 24))
-        return AVERROR(ENOSPC);
-    uint16_t *data = (uint16_t *)(t->input + start);
     int32_t *coeff = (int32_t *)(p ? td->uvblock[p-1] : td->block) + idx*16;
+    const int dct = type == DCT_DCT && !td->s->s.h.lossless;
+    // Marker bit 29 carries the exact 12-bit offset value inline.
+    // The full adjustment lands in the shader before ten-bit clipping.
+    if (dct && eob == 1) {
+        int delta = av_clip(2048 + tr_dc(*coeff, 4 + FFMIN(tx, 2)), 0, 4095);
+        *coeff = 0;
+        return delta == 2048 ? 0 : (1 << 29) | delta;
+    }
+    // The existing inter path verifies a signed byte suffices before
+    // clearing coefficients. Otherwise keep the 12-bit reference path.
+    if (dct && tx == TX_8X8) {
+        int result = tr_inter8(t, ends + idx, coeff, 1, 8);
+        if (result >= 0) return result;
+    }
+    int side = 4 << tx;
+    uint32_t *words = tr_space(t, side*side/2);
+    if (!words) return AVERROR(ENOSPC);
+    unsigned start = t->pos;
+    uint16_t *data = (uint16_t *)words;
     int done = 0;
-    if (type == DCT_DCT && !td->s->s.h.lossless) {
-        if (tx >= TX_16X16) {
-            done = tr_reduced(data, coeff, tx, eob, 0);
-            if (done < 0) return 0;
-        } else if (eob == 1) {
-            int delta = av_clip(2048 + tr_dc(*coeff, 4 + tx), 0, 4095);
-            *coeff = 0;
-            for (int i = 0; i < side*side; i += 8)
-                vst1q_u16(data+i, vdupq_n_u16(delta));
-            done = 1;
-        }
+    if (tx == TX_4X4 && !td->s->s.h.lossless &&
+        tr_byte4((int8_t *)data, coeff, type)) {
+        t->pos = start + 4;
+        return start | (1 << 30);
+    }
+    if (dct && tx >= TX_16X16) {
+        done = tr_reduced(data, coeff, tx, eob, 1);
+        if (done < 0) return 0;
     }
     if (!done) {
-        for (int i = 0; i < side*side/2; ++i) t->input[start+i] = 0x08000800u;
         int index = tx + 4*td->s->s.h.lossless;
-        tr_wide.itxfm_add[index][type]((uint8_t *)data, side*2, (int16_t *)coeff, eob);
+        done = tr_pack_wide(words, (int16_t *)coeff, index, type, eob, side);
     }
-    t->pos = end;
-    return start;
+    int packed = done - 1;
+    t->pos = start + (side*side/2 >> packed);
+    return start | (packed << 30);
 }
 
 static av_always_inline int tr_intra_plane_body(TrTile *t, VP9TileData *td, int p, int tx,
@@ -900,9 +1360,15 @@ static int tr_record(VP9TileData *td)
                 ((uint32_t)b->filter << 29);
         if (b->skip && !b->comp &&
             (b->bs == BS_8x8 || b->bs == BS_16x16 || b->bs == BS_32x32) &&
-            tr_skip_square(t, td, flags))
+            tr_square(t, td, flags, 0))
             return 0;
+        if (!b->skip && !b->comp && !s->s.h.lossless && b->tx <= TX_8X8 &&
+            (b->bs == BS_8x8 || b->bs == BS_16x16)) {
+            int status = tr_square(t, td, flags, 1);
+            if (status) return status < 0 ? status : 0;
+        }
     }
+    uint32_t *before = !b->intra && b->comp ? t->end[1] : t->next[1];
     for (int p = 0; p < 3; ++p) {
         int uv = !!p, scale = 8 >> uv;
         int bw = ff_vp9_bwh_tab[1][b->bs][0] * scale;
@@ -933,18 +1399,12 @@ static int tr_record(VP9TileData *td)
         // this block. Zero/DC-only residuals need no scratch allocation.
         if (b->bs <= BS_8x8 && tx < TX_16X16 && !s->s.h.lossless &&
             w == (4 << tx) && h == w) {
-            int eob = uv ? td->uveob[p-1][0] : td->eob[0];
-            if (eob <= 1) {
-                int32_t *coeff = (int32_t *)(uv ? td->uvblock[p-1] : td->block);
-                int dc = eob ? tr_dc(*coeff, 4 + tx) : 0;
-                if ((unsigned)(dc + 128) < 256) {
-                    if (eob) *coeff = 0;
-                    uint32_t r = dc ? 0x80000000u | (TR_DC_BASE + 4 * (uint8_t)dc) : 0;
-                    tr_pred(t, s->w, batch, flags | ox | (oy << 12),
-                            tr_motion(b, 0, 0, 0, 0),
-                            b->comp ? tr_motion(b, 1, 0, 0, 0) : 0, r);
-                    continue;
-                }
+            uint32_t payload;
+            if (tr_short_dc(td, p, tx, &payload)) {
+                tr_pred(t, s->w, batch, flags | ox | (oy << 12),
+                        tr_motion(b, 0, 0, 0, 0),
+                        b->comp ? tr_motion(b, 1, 0, 0, 0) : 0, payload);
+                continue;
             }
         }
         int size = 4 << batch;
@@ -969,6 +1429,36 @@ static int tr_record(VP9TileData *td)
                     }
                 }
             }
+        }
+    }
+    // Other 16x16 blocks may reach the direct chroma path after
+    // completing a larger luma transform. Require two matching in-plane
+    // origins and phases before retiring those two 8x8 commands.
+    if (!b->intra && !b->comp && b->bs == BS_16x16 &&
+        t->next[1] - before == 8 && t->next[2] < t->end[2]) {
+        const uint32_t *u = before, *v = u+4;
+        const unsigned pitch = t->width >> 1;
+        unsigned x = u[0] & 4095u, y = ((u[0] >> 12) & 8191u) - t->height;
+        if (x < pitch && y < (unsigned)(t->height >> 1) &&
+            v[0] == u[0] + pitch && v[1] == u[1] + pitch && v[2] == u[2]) {
+            tr_chroma_pair(t, u[0], u[1], u[2], u[3], v[3]);
+            t->next[1] = before;
+        }
+    }
+    // Compound sources already occupy two full words. The last
+    // word can hold two 16-bit DC indices, including zero for a skip.
+    // Leave crops, different vectors and full transforms untouched.
+    if (!b->intra && b->comp && b->bs == BS_16x16 &&
+        before - t->end[1] == 8 && t->next[2] < t->end[2]) {
+        const uint32_t *v = t->end[1], *u = v + 4;
+        unsigned pitch = t->width >> 1;
+        if (((u[3] | v[3]) & 0x7fff0000u) == 0 &&
+            v[0] == u[0] + pitch && v[1] == u[1] + pitch && v[2] == u[2] + pitch) {
+            uint32_t *q = t->end[2] -= 4;
+            q[0] = u[0] & ~(3u << 27);
+            q[1] = u[1]; q[2] = u[2];
+            q[3] = (u[3] & 65535u) | (v[3] << 16);
+            t->end[1] = before;
         }
     }
     return 0;

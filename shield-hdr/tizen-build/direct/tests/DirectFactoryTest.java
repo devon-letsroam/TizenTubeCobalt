@@ -24,8 +24,7 @@ import static dev.cobalt.media.ShieldDirectTest.*;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=34, manifest=Config.NONE)
 public class DirectFactoryTest {
-    static final String PROVIDER = "app.hdrtube.local4k", AUTHORITY = PROVIDER+".probe";
-    static final String PERMISSION = PROVIDER+".PROBE";
+    static final String PROVIDER = "io.gh.reisxd.tizentube.cobalt.hdr", AUTHORITY = PROVIDER+".decoder";
     final List<String> events = new ArrayList<>();
     final ProviderInfo provider = new ProviderInfo();
     final Context ctx = mock(Context.class);
@@ -64,6 +63,7 @@ public class DirectFactoryTest {
                 assertEquals(8*4194304,((SharedMemory)data.getParcelable("memory")).getSize());
                 assertNotNull(data.getBinder("callback"));
                 assertTrue(data.getBoolean("frameEvents"));
+                assertTrue(data.getBoolean("firstPictureOnly"));
                 assertEquals(6,data.getInt("colorTransfer"));
                 assertEquals(6,data.getInt("colorStandard"));
                 assertEquals(2,data.getInt("colorRange"));
@@ -95,15 +95,16 @@ public class DirectFactoryTest {
         when(ctx.getSharedPreferences("shield-video",0)).thenReturn(prefs);
         when(ctx.getPackageManager()).thenReturn(pm);
         when(ctx.getContentResolver()).thenReturn(app.getContentResolver());
-        when(ctx.checkSelfPermission(PERMISSION)).thenReturn(PackageManager.PERMISSION_GRANTED);
-        provider.exported = provider.enabled = true;
+        provider.exported = false;
+        provider.enabled = true;
         provider.applicationInfo = new ApplicationInfo();
-        provider.applicationInfo.uid = 45678;
+        provider.applicationInfo.uid = android.os.Process.myUid();
         provider.applicationInfo.enabled = true;
         provider.packageName = PROVIDER;
-        provider.readPermission = provider.writePermission = PERMISSION;
+        provider.name = "app.hdrtube.yt.ShieldDecoderProvider";
+        provider.authority = AUTHORITY;
+        provider.processName = PROVIDER+":decoder";
         when(pm.resolveContentProvider(AUTHORITY,0)).thenReturn(provider);
-        when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_MATCH);
         ShadowContentResolver.registerProviderInternal(AUTHORITY, fake);
         MediaCodecOutputTracker.instance = new MediaCodecOutputTracker(){
             public void register(MediaCodecBridge b) { events.add("registered"); }
@@ -124,17 +125,20 @@ public class DirectFactoryTest {
             color,-1,4194304,false,false,false);
     }
 
-    @Test public void rejectWrongPackageSignerOrPermissionWithoutContactingProvider() {
+    @Test public void rejectExternalOrUnexpectedComponentWithoutContactingProvider() {
         provider.packageName = "other";
         assertNull(create());
         provider.packageName = PROVIDER;
-        provider.readPermission = null;
+        provider.name = "other";
         assertNull(create());
-        provider.readPermission = PERMISSION;
-        provider.exported = false;
-        assertNull(create());
+        provider.name = "app.hdrtube.yt.ShieldDecoderProvider";
         provider.exported = true;
-        when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_NO_MATCH);
+        assertNull(create());
+        provider.exported = false;
+        provider.processName = PROVIDER;
+        assertNull(create());
+        provider.processName = PROVIDER+":decoder";
+        provider.applicationInfo.uid++;
         assertNull(create());
         assertTrue(events.isEmpty());
     }
@@ -159,12 +163,12 @@ public class DirectFactoryTest {
         assertTrue(events.contains("codec"));
     }
 
-    @Test public void webmPreferenceAndSignerBothRequiredBeforeProbing() throws Exception {
+    @Test public void webmPreferenceAndSameUidBothRequiredBeforeProbing() throws Exception {
         ShieldDirect.pqDisplay = () -> true;
         prefs.edit().putBoolean("prefer-hdr",false).commit();
         assertFalse(ShieldDirect.supported(ctx));
         prefs.edit().putBoolean("prefer-hdr",true).commit();
-        when(pm.checkSignatures(android.os.Process.myUid(),45678)).thenReturn(PackageManager.SIGNATURE_NO_MATCH);
+        provider.applicationInfo.uid++;
         assertFalse(ShieldDirect.supported(ctx));
         assertTrue(events.isEmpty());
     }

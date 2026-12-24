@@ -40,7 +40,8 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
     text = replace(text, '    VP9TileData *td = &s->td[jobnr];', '''    jobnr = ((const int *)tdata)[jobnr];
     VP9TileData *td = &s->td[jobnr];
     tr_current = tr_tile(avctx->opaque, jobnr);
-    if (!tr_current || tr_current->width != 8 * s->cols || tr_current->height != s->h ||
+    if (!tr_current || tr_current->width != 8 * s->cols || tr_current->height != 8 * s->rows ||
+        tr_current->visible_height != s->h ||
         !tr_current->input || !tr_current->depth)
         return td->error_info = AVERROR(EINVAL);''')
     # The worker no longer needs to save the unfiltered top edge or signal
@@ -56,6 +57,76 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
     text = text[:end] + '''    if (!td->error_info && s->s.h.filter.level && tr_finish_tile(tr_current) < 0)
         return td->error_info = AVERROR_INVALIDDATA;
 ''' + text[end:]
+    # A frame-parallel hidden picture may have more independent columns
+    # than workers. Resume a column only at a full superblock row boundary.
+    # All entropy, neighbor, residual and command state remains per-column.
+    first = text.index('int decode_tiles_mt(')
+    end = text.index('\n}', first) + 2
+    worker = text[first:end]
+    worker = 'int tr_decode_rows(AVCodecContext *avctx, int jobnr, int begin, int stop)\n' + worker[worker.index('{'):]
+    worker = replace(worker, '    jobnr = ((const int *)tdata)[jobnr];\n', '')
+    worker = replace(worker, '        td->c = &td->c_b[tile_row];', """        if (stop) {
+            // Sliced dispatch is restricted to streams with one tile row.
+            tile_row_start = begin * 8;
+            tile_row_end = stop * 8;
+            yoff += ls_y * 64 * begin;
+            uvoff += (ls_uv * 64 >> s->ss_v) * begin;
+        }
+        td->c = &td->c_b[tile_row];""")
+    worker = replace(worker, '    if (!td->error_info && s->s.h.filter.level',
+                     '    if ((!stop || stop == s->sb_rows) && !td->error_info && s->s.h.filter.level')
+    text = text[:first] + worker + """
+
+static int decode_tiles_mt(AVCodecContext *avctx, void *tdata, int jobnr, int threadnr)
+{
+    return tr_decode_rows(avctx, ((const int *)tdata)[jobnr], 0, 0);
+}
+
+typedef struct TrPart {
+    atomic_uint work;
+    int row;
+} TrPart;
+
+static int tr_work_rows(AVCodecContext *avctx, void *tdata, int jobnr, int threadnr)
+{
+    VP9Context *s = avctx->priv_data;
+    TrPart *parts = tdata;
+    for (;;) {
+        int index = 0;
+        unsigned best = 0;
+        for (int i = 0; i < s->active_tile_cols; ++i) {
+            unsigned work = atomic_load_explicit(&parts[i].work, memory_order_relaxed);
+            if (work > best) {
+                best = work;
+                index = i;
+            }
+        }
+        // Zero means finished or owned. An owner republishes its column
+        // before checking for more work, so no column can be stranded.
+        if (!best) return 0;
+        TrPart *part = parts + index;
+        if (!atomic_compare_exchange_strong_explicit(&part->work, &best, 0,
+                                                      memory_order_acquire, memory_order_relaxed))
+            continue;
+
+        int start = part->row;
+        int stop = FFMIN(start + 4, s->sb_rows);
+        int ret = tr_decode_rows(avctx, index, start, stop);
+        if (ret < 0) return ret;
+        if (s->td[index].error_info < 0) return s->td[index].error_info;
+        if (stop != s->sb_rows) {
+            const VPXRangeCoder *c = s->td[index].c;
+            unsigned bytes = c->buffer < c->end ? (unsigned)(c->end - c->buffer) : 0;
+            part->row = stop;
+            // Hand off all preceding writes, including the private range
+            // reader, edge contexts and the current upload arena cursor.
+            atomic_store_explicit(&part->work, bytes + 1 + (s->sb_rows - stop) * 256,
+                                  memory_order_release);
+        }
+    }
+}
+""" + text[end:]
+    text = '#include <stdatomic.h>\n' + text
     # FFmpeg schedules one worker per column, with the next unclaimed
     # column going to the first free worker. Prioritize heavier columns
     # by compressed length. Keep all per-tile state indexed by real column.
@@ -79,7 +150,24 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
                 }
                 order[at] = col;
             }
-            avctx->execute2(avctx, decode_tiles_mt, order, NULL, s->s.h.tiling.tile_cols);
+            // Sharing row groups helps even with smaller visible packets
+            // when four workers have eight independent columns to pull.
+            // Keep tiny pictures and other configurations on the old gate.
+            int threshold = avctx->thread_count == 4 && s->active_tile_cols == 8 &&
+                            !s->s.h.keyframe && !s->s.h.intraonly ? 8192 : 32768;
+            if ((s->s.h.invisible || pkt->size >= threshold) &&
+                s->s.h.parallelmode && s->s.h.tiling.tile_rows == 1 &&
+                avctx->thread_count > 1 && s->active_tile_cols > avctx->thread_count &&
+                s->sb_rows >= 8) {
+                TrPart parts[64];
+                for (int q = 0; q < s->active_tile_cols; ++q) {
+                    parts[q].row = 0;
+                    atomic_init(&parts[q].work, lengths[q] + 1 + s->sb_rows * 256);
+                }
+                avctx->execute2(avctx, tr_work_rows, parts, NULL, avctx->thread_count);
+            } else {
+                avctx->execute2(avctx, decode_tiles_mt, order, NULL, s->s.h.tiling.tile_cols);
+            }
             for (i = 0; i < s->active_tile_cols; ++i) {
                 if (s->td[i].error_info < 0) {
                     ret = s->td[i].error_info;
@@ -93,11 +181,11 @@ _Static_assert(sizeof(VP9Filter) == 192, "unexpected VP9 filter layout");''')
             return ret;
         }
         frame->pts     = pkt->pts;''')
-    text = replace(text, '    // main tile decode loop', '''    // All supported luma heights are 8-aligned. A partial 4:2:0
-    // chroma strip still contains a full four-sample transform.
+    text = replace(text, '    // main tile decode loop', '''    // Storage is rounded up to whole transform blocks. Keep the
+    // original dimensions for motion compensation and presentation.
     if (!avctx->opaque || avctx->active_thread_type != FF_THREAD_SLICE ||
-        f->format != AV_PIX_FMT_YUV420P10LE || (f->width & 1) || (f->height & 7) ||
-        f->width > 4096 || f->height > 3840 || f->width * f->height > 3840 * 2160) {
+        f->format != AV_PIX_FMT_YUV420P10LE || f->width < 64 || f->height < 64 ||
+        f->width > 3840 || f->height > 3840 || (f->width > 2160 && f->height > 2160)) {
         ret = AVERROR(EINVAL);
         goto fail;
     }
@@ -129,43 +217,49 @@ def block_source(text):
     text = text.replace('s->ss_h', '1').replace('s->ss_v', '1')
     text = text.replace('s->pass', '0').replace('s->bytesperpixel', '2')
     text = text.replace('td->s->s.h.bpp', '10')
-    # Reuse the decoder's probability tree verbatim for 10-bit
-    # frame-parallel tiles. They never consume symbol counts.
+    # Reuse FFmpeg's 10-bit magnitude tree. Start without adaptation
+    # counters, then specialize a second reader that records every token.
     first = text.index('        if (!vpx_rac_get_prob_branchy(c, tp[2])) { // one')
     last = text.index('#define STORE_COEF', first)
     tree = text[first:last]
     tree = replace(tree, '            if (collect)\n                cnt[band][nnz][1]++;\n', '')
     tree = replace(tree, '            if (collect)\n                cnt[band][nnz][2]++;\n', '')
+    # Share the table and arithmetic tree, with one refill check
+    # for the frequent zero and signed-one paths.
+    tree = replace(tree, 'vpx_rac_get_prob_branchy(c, tp[2])', 'tr_symbol(&r, tp[2], 0)')
+    tree = re.sub(r'vpx_rac_get_prob(?:_branchy)?\(c, ([^()]+)\)', r'tr_symbol(&r, \1, 1)', tree)
     fast = """static av_noinline __attribute__((hot)) int tr_fast(VPXRangeCoder *state, int16_t *coef, int n_coeffs,
                                 const uint8_t (*p)[6][11], int nnz,
                                 const int16_t *scan, const int16_t *qmul)
 {
-    VPXRangeCoder local = *state;
-    VPXRangeCoder *c = &local;
+    TrReader r = { (uint64_t)state->code_word << 40, (unsigned)state->high,
+                   state->bits, state->buffer, state->end };
+    tr_initialize(&r);
     int i = 0;
     const int is8bitsperpixel = 0, bpp = 10;
     const TrScan *all = tr_lookup(scan, n_coeffs);
+    const TrScan *it = all;
     const uint8_t *tp = p[0][nnz];
     uint8_t cache[1024];
     do {
         int val, rc;
         TrScan entry;
         for (;;) {
-            entry = all[i];
+            entry = *it++;
             rc = (uint16_t)entry;
-            if (vpx_rac_get_prob_branchy(c, tp[1])) break;
+            if (tr_symbol(&r, tp[1], 1)) break;
             cache[rc] = 0;
             if (++i == n_coeffs) goto done;
             tp = tr_probs(entry, &p[0][0][0], cache);
         }
 """ + tree + """
         val = (val * (unsigned)qmul[!!i]) >> (n_coeffs == 1024);
-        AV_WN32A(&coef[2 * rc], vp89_rac_get(c) ? -val : val);
+        AV_WN32A((uint8_t *)coef + 4 * (unsigned)rc, tr_signed(&r, val));
         if (++i == n_coeffs) break;
         tp = tr_probs(entry, &p[0][0][0], cache);
-    } while (vpx_rac_get_prob_branchy(c, tp[0]));
+    } while (tr_next_coeff(&r, tp[0]));
 done:
-    *state = local;
+    tr_finish_reader(state, &r);
     return i;
 }
 
@@ -174,7 +268,7 @@ done:
     # The smaller parser uses a 48-bit queue of those context sums.
     # Each zero just advances the queue. Both parsers use the same tree.
     small = replace(fast, 'tr_fast(', 'tr_small(')
-    small = replace(small, '    uint8_t cache[1024];', '    uint64_t sums = 0;')
+    small = replace(small, '    uint8_t cache[1024];', '    uint64_t sums = 0x1111111111111111ull;')
     small = replace(small, '        int val, rc;', '        int val, rc, energy;')
     small = replace(small, '            rc = (uint16_t)entry;', '            rc = entry & 63;')
     small = replace(small, '            cache[rc] = 0;\n', '')
@@ -185,10 +279,39 @@ done:
     small = small.replace('tr_probs(entry, &p[0][0][0], cache)',
                           'tr_context(entry, (const uint8_t *)p, &sums)')
     idx = text.index('static int decode_coeffs_b_16bpp(')
-    text = text[:idx] + '#include "meta.inc"\n' + small + fast + text[idx:]
+    # Generate a second copy only for frames requiring adaptive symbol
+    # counts. Every visited position has a token update. EOB is read once
+    # at entry and after nonzero tokens unless the scan is already full.
+    def counted(source, lookup, update):
+        source = replace(source, 'static av_noinline __attribute__((hot)) int tr_',
+                         'static av_noinline int tr_count_')
+        source = replace(source, 'const int16_t *qmul)',
+                         'const int16_t *qmul, unsigned (*cnt)[6][3], unsigned (*eob)[6][2])')
+        source = replace(source, '    int i = 0;', '    int i = 0, band = 0;')
+        source = replace(source, '            if (tr_symbol(&r, tp[1], 1)) break;',
+                         """            if (tr_symbol(&r, tp[1], 1)) break;
+            cnt[band][nnz][0]++;""")
+        source = replace(source, '        if (!tr_symbol(&r, tp[2], 0)) { // one',
+                         """        int more = tr_symbol(&r, tp[2], 0);
+        cnt[band][nnz][1 + more]++;
+        if (!more) {""")
+        if source.count(lookup) != 2:
+            raise RuntimeError('Unexpected VP9 coefficient context updates')
+        source = source.replace(lookup, update)
+        return replace(source, '    } while (tr_next_coeff(&r, tp[0]));',
+                       """        int next = tr_next_coeff(&r, tp[0]);
+        eob[band][nnz][next]++;
+        if (!next) break;
+    } while (1);""")
 
-    # Read the first EOB flag inline so an empty transform needs no parser
-    # call or cache. Keep the original count-collecting path out of line.
+    counted_small = counted(small, 'tr_context(entry, (const uint8_t *)p, &sums)',
+                            'tr_counted(p, (uint16_t)entry >> 6, tr_small_context(&sums), &band, &nnz)')
+    counted_fast = counted(fast, 'tr_probs(entry, &p[0][0][0], cache)',
+                           'tr_counted(p, entry >> 48, tr_large_context(entry, cache), &band, &nnz)')
+    parsers = small + fast + counted_small + counted_fast
+    text = text[:idx] + '#include "meta.inc"\n' + parsers + text[idx:]
+
+    # Keep empty transforms inline. Only the adaptive version updates EOB.
     for name in ('decode_coeffs_b_16bpp', 'decode_coeffs_b32_16bpp'):
         first = text.index('static int ' + name + '(')
         last = text.index('\n}', first) + 2
@@ -201,10 +324,38 @@ done:
             return tr_small(td->c, coef, n_coeffs, p, nnz, scan, qmul);
         return tr_fast(td->c, coef, n_coeffs, p, nnz, scan, qmul);
     }
-#endif
+    int first = vpx_rac_get_prob_branchy(td->c, p[0][nnz][0]);
+    eob[0][nnz][first]++;
+    if (!first) return 0;
+    if (n_coeffs <= 64)
+        return tr_count_small(td->c, coef, n_coeffs, p, nnz, scan, qmul, cnt, eob);
+    return tr_count_fast(td->c, coef, n_coeffs, p, nnz, scan, qmul, cnt, eob);
+#else
     return tr_slow_""" + name + """(td, coef, n_coeffs, cnt, eob, p, nnz, scan, nb, band_counts, qmul);
+#endif
 }"""
         text = text[:first] + normal + '\n\n' + quick + text[last:]
+    # One complete 8x8 cell with an 8x8 transform contains one Y,
+    # one U and one V transform. Constant-fold the loop bounds while
+    # preserving the original scans, neighbor state and symbol counts.
+    first = text.index('static av_always_inline int decode_coeffs(')
+    last = text.index('\n}', first) + 2
+    cell = replace(text[first:last], 'static av_always_inline int decode_coeffs(',
+                   'static av_noinline int tr_coeff8(')
+    for i, axis, pos, size in ((0, 'cols', 'col', 'w4'), (1, 'rows', 'row', 'h4')):
+        cell = replace(cell, f'ff_vp9_bwh_tab[1][b->bs][{i}] << 1', '2')
+        cell = replace(cell, f'FFMIN(2 * (s->{axis} - {pos}), {size})', '2')
+    cell = cell.replace('b->tx', 'TX_8X8').replace('b->uvtx', 'TX_4X4')
+    text = text[:first] + cell + '\n\n' + text[first:]
+    text = replace(text, 'has_coeffs = decode_coeffs_16bpp(td);',
+                   'has_coeffs = bs == BS_8x8 && b->tx == TX_8X8 ? tr_coeff8(td, 0) : decode_coeffs_16bpp(td);')
+    # Fast exits below occur after optional block-structure reporting.
+    text = replace(text, '        if (!b->skip) {\n            int has_coeffs;',
+                   """        if (b->skip && !b->intra && !b->comp && !td->error_info &&
+            (bs == BS_8x8 || bs == BS_16x16) && tr_skipped(td, lflvl))
+            return;
+        if (!b->skip) {
+            int has_coeffs;""")
     return replace(text, 'void ff_vp9_decode_block(',
                    '#include "record.inc"\n\nvoid ff_vp9_decode_block(')
 
@@ -341,6 +492,72 @@ static av_always_inline int tr_filter_mode(VPXRangeCoder *c, const uint8_t *p)
     return frame, block
 
 
+def parallel_motion(block):
+    # tr_single shares a local range reader across mode and motion syntax.
+    # tr_mode does the same for compound, segmented and smaller blocks.
+    # The frame-parallel decoder never reads the adaptation counts. Keep
+    # FFmpeg's predictor, precision adjustment and component reconstruction.
+    first = block.index('static av_always_inline int read_mv_component(')
+    last = block.index('\n}', block.index('void tr_fill_mv(', first)) + 2
+    code = block[first:last] + '\n\n'
+    code = re.sub(r'\s*td->counts\.mv_[^;\n]+;', '', code)
+    code = replace(code, 'int read_mv_component(VP9TileData *td,',
+                   'int tr_direct_component(VP9TileData *td, VPXRangeCoder *r,')
+    code = replace(code, 'void tr_fill_mv(VP9TileData *td,',
+                   'static av_always_inline void tr_direct_mv(VP9TileData *td, VPXRangeCoder *r,')
+    code = replace(code, 'int mode, int sb)', 'int mode, int sb, int single)')
+    code = replace(code, 'if (b->comp)', 'if (!single && b->comp)')
+    code = code.replace('find_ref_mvs(td,', 'tr_pred_mv(td,')
+    code = code.replace('read_mv_component(td,', 'tr_direct_component(td, r,')
+    code = code.replace('td->c,', 'r,')
+    code = replace(code, 'vp89_rac_get_tree(r, ff_vp9_mv_class_tree,\n                                 ',
+                   'tr_direct_class(r, ')
+    if re.search(r'td->(?:counts|c)\b', code):
+        raise RuntimeError('Unexpected state access in VP9 motion parser')
+    # Direct expansion of ff_vp9_mv_class_tree in the pinned vp9data.c.
+    return """// For whole 8x8 and 16x16 blocks the first two candidates are
+// always top then left. FFmpeg compares raw vectors before clipping.
+// Fall back on any miss, including a second reference in either pair.
+static av_always_inline void tr_pred_mv(VP9TileData *td, VP9mv *pmv,
+                                         int ref, int z, int idx, int sb)
+{
+    const VP9Context *s = td->s;
+    int row = td->row, col = td->col;
+    if (sb == -1 && row > 0 && (td->b->bs == BS_8x8 || td->b->bs == BS_16x16)) {
+        const VP9mvrefPair *pairs = s->s.frames[CUR_FRAME].mv;
+        const VP9mvrefPair *top = &pairs[(row - 1) * s->sb_cols * 8 + col];
+        if (top->ref[0] == ref) {
+            if (!idx) {
+                clamp_mv(pmv, &top->mv[0], td);
+                return;
+            }
+            if (col > td->tile_col_start) {
+                const VP9mvrefPair *left = &pairs[row * s->sb_cols * 8 + col - 1];
+                uint32_t first = AV_RN32A(&top->mv[0]);
+                if (left->ref[0] == ref && first != 0x80008000U && first != AV_RN32A(&left->mv[0])) {
+                    clamp_mv(pmv, &left->mv[0], td);
+                    return;
+                }
+            }
+        }
+    }
+    find_ref_mvs(td, pmv, ref, z, idx, sb);
+}
+
+static av_always_inline int tr_direct_class(VPXRangeCoder *r, const uint8_t *p)
+{
+    if (!vpx_rac_get_prob_branchy(r, p[0])) return 0;
+    if (!vpx_rac_get_prob_branchy(r, p[1])) return 1;
+    if (!vpx_rac_get_prob_branchy(r, p[2])) return 2 + vpx_rac_get_prob(r, p[3]);
+    if (!vpx_rac_get_prob_branchy(r, p[4])) return 4 + vpx_rac_get_prob(r, p[5]);
+    if (!vpx_rac_get_prob_branchy(r, p[6])) return 6;
+    if (!vpx_rac_get_prob_branchy(r, p[7])) return 7 + vpx_rac_get_prob(r, p[8]);
+    return 9 + vpx_rac_get_prob(r, p[9]);
+}
+
+""" + code
+
+
 def single_reference(block):
     # For nonsegmented, single-reference inter frames, let the compiler
     # remove the compound/segmentation trees and sub-8x8 motion states.
@@ -355,21 +572,52 @@ def single_reference(block):
     quick = quick.replace('s->s.h.txfmmode == TX_SWITCHABLE', '1')
     quick = quick.replace('b->bs > BS_8x8', '0').replace('b->bs <= BS_8x8', '1')
     quick = quick.replace('s->above_comp_ctx[col]', '0').replace('td->left_comp_ctx[row7]', '0')
-    # Keep the reader local except during the one call that can consume
-    # motion bits through td->c. Sub-8x8 blocks use the general parser.
+    # Sub-8x8 and compound blocks still go through tr_mode below.
     quick = quick.replace('(td->c,', '(&reader,')
     quick = replace(quick, '    const VP9Context *s = td->s;', '''    VPXRangeCoder reader = *td->c;
     const VP9Context *s = td->s;''')
-    quick = replace(quick, '            tr_fill_mv(td, b->mv[0], b->mode[0], -1);', '''            *td->c = reader;
-            tr_fill_mv(td, b->mv[0], b->mode[0], -1);
-            reader = *td->c;''')
+    quick = replace(quick, 'tr_fill_mv(td, b->mv[0], b->mode[0], -1);',
+                    'tr_direct_mv(td, &reader, b->mv[0], b->mode[0], -1, 1);')
+    quick = replace(quick, 'vref = b->ref[b->comp ? s->s.h.signbias[s->s.h.varcompref[0]] : 0];',
+                    'vref = b->ref[0];')
+    quick = quick.replace('} else if (b->comp) {', '} else if (0) {')
     quick = quick[:-1] + '    *td->c = reader;\n}'
-    block = block[:first] + quick + '\n\n' + block[first:]
+    # Most motion blocks are 8x8 or 16x16. Fix their context widths
+    # and reference-store bounds, retaining the partial 16x16 edge.
+    cells = ''
+    for size in (8, 16):
+        bs = f'BS_{size}x{size}'
+        cell = replace(quick, 'void tr_single(', f'void tr_single{size}(').replace('b->bs', bs)
+        for axis in (0, 1):
+            cell = cell.replace(f'ff_vp9_bwh_tab[1][{bs}][{axis}]', str(size // 8))
+        if size == 8:
+            cell = replace(cell, 'FFMIN(s->cols - col, bw4)', '1')
+            cell = replace(cell, 'FFMIN(s->rows - row, bh4)', '1')
+        cells += cell + '\n\n'
+    generic = block[first:last].replace('(td->c,', '(&reader,')
+    generic = replace(generic, '    const VP9Context *s = td->s;', '''    VPXRangeCoder reader = *td->c;
+    const VP9Context *s = td->s;''')
+    generic = replace(generic, 'tr_fill_mv(td, b->mv[0], b->mode[0], -1);',
+                      'tr_direct_mv(td, &reader, b->mv[0], b->mode[0], -1, 0);')
+    generic = generic.replace('tr_fill_mv(td, ', 'tr_other_mv(td, &reader, ')
+    generic = generic[:-1] + '    *td->c = reader;\n}'
+    helper = parallel_motion(block)
+    helper += '''static av_noinline void tr_other_mv(VP9TileData *td, VPXRangeCoder *r, VP9mv *mv, int mode, int sb)
+{
+    tr_direct_mv(td, r, mv, mode, sb, 0);
+}
+
+'''
+    block = block[:first] + helper + quick + '\n\n' + cells + generic + block[last:]
     block = replace(block, '        if (s->s.h.parallelmode) tr_mode(td); else decode_mode(td);',
                     '''        if (!s->s.h.parallelmode) decode_mode(td);
         else if (!s->s.h.keyframe && !s->s.h.intraonly && !s->s.h.segmentation.enabled &&
                  s->s.h.comppredmode == PRED_SINGLEREF && s->s.h.filtermode == FILTER_SWITCHABLE &&
-                 s->s.h.txfmmode == TX_SWITCHABLE && b->bs <= BS_8x8) tr_single(td);
+                 s->s.h.txfmmode == TX_SWITCHABLE && b->bs <= BS_8x8) {
+            if (bs == BS_8x8) tr_single8(td);
+            else if (bs == BS_16x16) tr_single16(td);
+            else tr_single(td);
+        }
         else tr_mode(td);''')
     return block
 
@@ -398,17 +646,56 @@ def key_modes(block):
     key = key.replace('s->s.h.keyframe || s->s.h.intraonly', '1')
     key = key.replace('!s->s.h.keyframe && !s->s.h.intraonly', '0')
     key = key.replace('s->s.h.segmentation.enabled', '0')
-    key = re.sub(r'vp89_rac_get_tree\(td->c, ff_vp9_intramode_tree,\s*',
-                 'tr_intra_mode(td->c, ', key)
-    key = key.replace('(td->c,', '(&reader,')
-    key = replace(key, '    const VP9Context *s = td->s;', """    VPXRangeCoder reader = *td->c;
-    const VP9Context *s = td->s;""")
-    key = key[:-1] + '    *td->c = reader;\n}'
+    key = re.sub(r'vp89_rac_get_tree\(&reader, ff_vp9_intramode_tree,\s*',
+                 'tr_intra_mode(&reader, ', key)
     block = block[:first] + tree + key + '\n\n' + block[first:]
     return replace(block, '        else tr_mode(td);', """        else if ((s->s.h.keyframe || s->s.h.intraonly) && !s->s.h.segmentation.enabled)
             tr_key(td);
         else tr_mode(td);""")
 
+
+def private_contexts(frame, block):
+    # The reference decoder uses one above-row array per field. At 4K its
+    # eight columns write adjacent stretches of 56 or 64 consecutive bytes.
+    # The GPU handles edge extension, so the per-column edge scratch is idle.
+    # Keep identical global column indices and independent tile lifetimes.
+    if 'edge_emu_buffer' in frame or 'edge_emu_buffer' in block:
+        raise RuntimeError('Pinned VP9 decoder uses edge scratch')
+    header = '''
+typedef struct __attribute__((may_alias)) TrAbove {
+    uint8_t above_partition_ctx[512], above_skip_ctx[512], above_txfm_ctx[512];
+    uint8_t above_intra_ctx[512], above_ref_ctx[512], above_comp_ctx[512];
+    uint8_t above_filter_ctx[512], above_segpred_ctx[512], above_mode_ctx[1024];
+    uint8_t above_y_nnz_ctx[1024], above_uv_nnz_ctx[2][512];
+} TrAbove;
+_Static_assert(sizeof(TrAbove) <= sizeof(((VP9TileData *)0)->edge_emu_buffer), "VP9 scratch size");
+#define TR_ABOVE(td) ((TrAbove *)(void *)(td)->edge_emu_buffer)
+'''
+    include = '#include "vp9dec.h"'
+    frame = replace(frame, include, include+header)
+    block = block.replace(include, include+header, 1)
+    block = block.replace('s->above', 'TR_ABOVE(td)->above')
+    block = block.replace('TR_ABOVE(td)->above_mv_ctx', 's->above_mv_ctx')
+    block = block.replace('SET_CTXS(s, above,', 'SET_CTXS(TR_ABOVE(td), above,')
+    frame = replace(frame, 's->above_partition_ctx[col]', 'TR_ABOVE(td)->above_partition_ctx[col]')
+    start = frame.index('    memset(s->above_partition_ctx,')
+    end = frame.index('    s->pass =', start)
+    frame = frame[:start] + frame[end:]
+    at = '    td->tile_col_start  = tile_col_start;\n    uvoff ='
+    return replace(frame, at, '''    td->tile_col_start  = tile_col_start;
+    if (!begin) {
+        TrAbove *a = TR_ABOVE(td);
+        int x = tile_col_start, n = tile_col_end - x;
+        int intra = s->s.h.keyframe || s->s.h.intraonly;
+        memset(a->above_partition_ctx + x, 0, n);
+        memset(a->above_skip_ctx + x, 0, n);
+        memset(a->above_mode_ctx + (x << intra), intra ? DC_PRED : NEARESTMV, n << intra);
+        memset(a->above_y_nnz_ctx + 2*x, 0, 2*n);
+        memset(a->above_uv_nnz_ctx[0] + x, 0, n);
+        memset(a->above_uv_nnz_ctx[1] + x, 0, n);
+        memset(a->above_segpred_ctx + x, 0, n);
+    }
+    uvoff ='''), block
 
 if __name__ == '__main__':
     if len(sys.argv) != 2:
@@ -422,5 +709,6 @@ if __name__ == '__main__':
     frame, block = fixed_trees(frame, block)
     block = single_reference(block)
     block = key_modes(block)
+    frame, block = private_contexts(frame, block)
     Path('translate_frame.c').write_text(lazy_planes(codec, frame))
     Path('translate_block.c').write_text(block)

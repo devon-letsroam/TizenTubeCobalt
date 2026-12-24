@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the offscreen benchmark after building the fork's HDRTube companion.
+# Build the private decoder or its offscreen benchmark using the patched HDRTube checkout.
 set -euo pipefail
 [[ $# == 2 || ( $# == 3 && ${3:-} == --player ) ]] || {
     echo "usage: $0 HDRTUBE_DIR OUTPUT_DIR [--player]" >&2
@@ -38,6 +38,8 @@ for name in translate_frame translate_block; do
         -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -I"$libs/config" -I"$ff" \
         -I"$ff/libavcodec" -I"$ff/compat/stdbit" -c "$name.c" -o "$name.o"
 done
+"$shaders/glslc" -O --target-env=vulkan1.1 -DTILE=8 -DCOMPOUND_INTER -DDIRECT_INTER "$src/inter.comp" -o compound8.spv
+"$shaders/spirv-val" --target-env vulkan1.1 compound8.spv
 for shader in triangle.vert pq.frag; do
     name="${shader%%.*}"
     "$shaders/glslc" -O --target-env=vulkan1.1 "$src/$shader" -o "$name.spv"
@@ -45,6 +47,8 @@ for shader in triangle.vert pq.frag; do
     "$shaders/glslc" -O --target-env=vulkan1.1 -mfmt=c "$src/$shader" -o "$name.inc"
 done
 if [[ ${3:-} == --player ]]; then
+    # Opt in with TEGRA_TIMING=1 for sustained decoder wall-time samples.
+    if [[ ${TEGRA_TIMING:-0} == 1 ]]; then common+=(-DTEGRA_TIMING); fi
     python3 "$src/shaders.py" > shaders.h
     "$cc++" "${common[@]}" -I. -DTEGRA_PLAYER -fPIC -std=c++17 -shared \
         -Wl,--no-undefined,--exclude-libs,ALL,-z,max-page-size=16384 \

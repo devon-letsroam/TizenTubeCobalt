@@ -65,13 +65,15 @@ public:
                 return result;
             }
         }
-        // Keep the aligned path free of texture-size queries and divisions.
-        const bool preview=(w&7u) || w<640u;
-        const VkSpecializationMapEntry entries[]={{0,0,4},{1,4,4},{2,8,4},{3,12,4},{4,16,4}};
-        struct Sampling { uint32_t crop; float dx,dy,lastX,lastY; };
-        static_assert(sizeof(Sampling)==20);
-        const Sampling sampling={preview?w:0u,0.5f/w,1.0f/(3*h),float(w-1),float(h-1)};
-        const VkSpecializationInfo info{5,entries,sizeof(sampling),&sampling};
+        // VP9 storage is padded to whole 8x8 blocks. Only the scale uses
+        // that size. Clamp interpolation to the last visible chroma center.
+        const uint32_t pitch=(w+7u)&~7u, rows=(h+7u)&~7u;
+        const VkSpecializationMapEntry entries[]={{0,0,4},{1,4,4},{2,8,4},{3,12,4}};
+        struct Sampling { float dx,dy,lastX,lastY; };
+        static_assert(sizeof(Sampling)==16);
+        // An odd last pixel still blends its two neighbors in a 3:1 ratio.
+        const Sampling sampling={0.5f/(pitch+16),1.0f/(3*rows),float((w-1u)|1u),float((h-1u)|1u)};
+        const VkSpecializationInfo info{4,entries,sizeof(sampling),&sampling};
         stages[1].pSpecializationInfo=&info;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -111,7 +113,7 @@ public:
         return result;
     }
 
-    VkResult record(VkCommandBuffer cmd,VkDescriptorSet set,VkImageView view) {
+    VkResult record(VkCommandBuffer cmd,VkDescriptorSet set,VkImageView view,bool deferReuse=false) {
         VkFramebuffer fb{};
         for (auto v:targets) if(v.view==view){fb=v.fb;break;}
         if (!fb) {
@@ -139,12 +141,24 @@ public:
         begin.framebuffer=fb;
         begin.renderArea={{0,0},extent};
         vkCmdBeginRenderPass(cmd,&begin,VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        vkCmdDraw(cmd,3,1,0,0);
+        if (!set) {
+            // One opaque black PQ buffer. No source picture is sampled.
+            VkClearAttachment color{};
+            color.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
+            color.clearValue.color.float32[3]=1.f;
+            VkClearRect region{begin.renderArea,0,1};
+            vkCmdClearAttachments(cmd,1,&color,1,&region);
+        } else {
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
+            vkCmdDraw(cmd,3,1,0,0);
+        }
         vkCmdEndRenderPass(cmd);
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
+        // A buffered decoder defers this execution dependency until
+        // the first overwrite of a picture sampled by a queued draw.
+        if (!deferReuse)
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
         return VK_SUCCESS;
     }
     void close() {

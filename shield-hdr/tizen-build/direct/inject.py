@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guarded direct VP9 adapter for the verified, staged TizenTube 2.0.3 ARM release."""
+"""Guarded direct VP9 adapter for the verified TizenTube 2.0.3 ARM64 release."""
 import hashlib
 from pathlib import Path
 import re
@@ -10,6 +10,7 @@ B = 'Ldev/cobalt/media/MediaCodecBridge;'
 D = 'Ldev/cobalt/media/ShieldDirect;'
 RESULT = 'Ldev/cobalt/media/MediaCodecBridge$CreateMediaCodecBridgeResult;'
 EXPECTED = {
+    'VideoSurfaceView': '6c2311aaa3e6ddd1a684f39d76827a6f2511df3fd2e4fb5782da749a5a51988a',
     'MediaCodecBridge': 'fe0c8c5a365ccabea38a79d496772d863d9f1123f6f0d8480858e78a085ccdb5',
     'MediaCodecBridge$ColorInfo': '5855788422568cddd919a0a622d02bd1c060c8dde76af1c4599f47673d2c0643',
     'MediaCodecBridge$1': '8a4c64539cfc9a4c2fa6890ec8abd22072fe660c441e0119f48af7810b6ee895',
@@ -147,14 +148,77 @@ def patch_bridge(s):
     return-void''')))
 
 
+def patch_surface(s):
+    s = once(s, '# instance fields\n', '# instance fields\n.field private mShieldOrderThread:Ljava/lang/Thread;\n')
+    return s + '''
+# Only the direct HDR lifecycle invokes this entry point. The normal
+# setZOrderOnTop() method and all of Cobalt's fields are left alone.
+.method public final shieldSetZOrder(Z)V
+    .locals 2
+    invoke-super {p0, p1}, Landroid/view/SurfaceView;->setZOrderOnTop(Z)V
+    sget v0, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v1, 0x1e
+    if-ne v0, v1, :done
+    invoke-virtual {p0}, Landroid/view/View;->isAttachedToWindow()Z
+    move-result v0
+    if-eqz v0, :done
+    invoke-virtual {p0}, Landroid/view/View;->getVisibility()I
+    move-result v0
+    if-nez v0, :done
+    invoke-static {}, Ljava/lang/Thread;->currentThread()Ljava/lang/Thread;
+    move-result-object v1
+    iput-object v1, p0, Ldev/cobalt/media/VideoSurfaceView;->mShieldOrderThread:Ljava/lang/Thread;
+    :refresh
+    invoke-super {p0, v0}, Landroid/view/SurfaceView;->setVisibility(I)V
+    :end_refresh
+    .catchall {:refresh .. :end_refresh} :cleanup
+    const/4 v1, 0x0
+    iput-object v1, p0, Ldev/cobalt/media/VideoSurfaceView;->mShieldOrderThread:Ljava/lang/Thread;
+    :done
+    return-void
+
+    :cleanup
+    move-exception v0
+    const/4 v1, 0x0
+    iput-object v1, p0, Ldev/cobalt/media/VideoSurfaceView;->mShieldOrderThread:Ljava/lang/Thread;
+    throw v0
+.end method
+
+# Android R SurfaceView.updateSurface() uses getLocationInSurface solely
+# for its dirty check, then getLocationInWindow for the actual transaction.
+# Invalidate the first comparison once and only on that same stack.
+.method public getLocationInSurface([I)V
+    .locals 2
+    invoke-super {p0, p1}, Landroid/view/SurfaceView;->getLocationInSurface([I)V
+    iget-object v0, p0, Ldev/cobalt/media/VideoSurfaceView;->mShieldOrderThread:Ljava/lang/Thread;
+    if-eqz v0, :done
+    invoke-static {}, Ljava/lang/Thread;->currentThread()Ljava/lang/Thread;
+    move-result-object v1
+    if-ne v0, v1, :done
+    const/4 v0, 0x0
+    iput-object v0, p0, Ldev/cobalt/media/VideoSurfaceView;->mShieldOrderThread:Ljava/lang/Thread;
+    aget v1, p1, v0
+    xor-int/lit8 v1, v1, 0x1
+    aput v1, p1, v0
+    :done
+    return-void
+.end method
+'''
+
+
 def main(src):
     p = src/'AndroidManifest.xml'
     tree=ET.parse(p)
     root=tree.getroot()
     check(root.get('package')=='io.gh.reisxd.tizentube.cobalt.hdr' and root.get(A+'versionCode')=='203'
           and root.get(A+'versionName')=='2.0.3',
-          'expected staged 2.0.3 ARM fork')
-    check(any(v.get(A+'name')=='app.hdrtube.local4k.PROBE' for v in root.findall('uses-permission')), 'probe permission')
+          'expected staged 2.0.3 ARM64 fork')
+    host=root.get('package')
+    providers=[v for v in root.findall('application/provider') if v.get(A+'authorities')==host+'.decoder']
+    check(len(providers)==1 and providers[0].get(A+'name')=='app.hdrtube.yt.ShieldDecoderProvider'
+          and providers[0].get(A+'process')==':decoder' and providers[0].get(A+'exported')=='false'
+          and not any('app.hdrtube.local4k' in value for n in root.iter() for value in n.attrib.values()),
+          'private decoder provider')
     check(not list(src.glob('smali*/dev/cobalt/media/ShieldDirect*.smali')), 'duplicate adapter')
     folder=src/'smali_classes2/dev/cobalt/media'
     for name, digest in EXPECTED.items():
@@ -162,15 +226,11 @@ def main(src):
         check(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==digest,
               'missing, changed or already patched '+name)
     path=folder/'MediaCodecBridge.smali'
-    path.write_text(patch_bridge(path.read_text()))
-    queries=root.find('queries')
-    if queries is None:
-        queries=ET.Element('queries')
-        root.insert(0,queries)
-    if not any(n.get(A+'authorities')=='app.hdrtube.local4k.probe' for n in queries.findall('provider')):
-        ET.SubElement(queries, 'provider', {A+'authorities':'app.hdrtube.local4k.probe'})
-        ET.register_namespace('android',A[1:-1])
-        tree.write(p, encoding='utf-8', xml_declaration=True)
+    surface=folder/'VideoSurfaceView.smali'
+    bridge_data=patch_bridge(path.read_text())
+    surface_data=patch_surface(surface.read_text())
+    path.write_text(bridge_data)
+    surface.write_text(surface_data)
 
 
 if __name__=='__main__':

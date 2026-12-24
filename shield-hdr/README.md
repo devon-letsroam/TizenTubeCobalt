@@ -1,25 +1,35 @@
 # Shield HDR for TizenTube Cobalt
 
-The signed Android fork uses one Cobalt player. Cobalt requests the media, drives its audio clock and owns captions, controls and quality selection. For an eligible clear HDR track, Cobalt sends compressed video packets to the 64-bit Tegra decoder through shared memory. The decoder renders onto the video surface Cobalt supplies. No second player, media request or host login is needed by the decoder. The two APKs must have the same signer.
+Install **TizenTube-HDR.apk** on the 64-bit Shield TV Pro. It contains Cobalt and its private ARM64 decoder. The stock TizenTube app can stay installed. The fork has a separate application ID and keeps its own settings and sign-in across updates signed with the same key.
+
+Cobalt runs one player. It requests audio and video, owns the playback clock and handles the remote, captions and menus. For a verified clear HDR track the fork passes compressed packets through shared memory to its own decoder process. The decoder draws into Cobalt’s existing video surface. Playback needs no second app, external server or PC.
 
 ## Choose HDR or SDR
 
-Use **TizenTube HDR** with a 4K HDR10 display at 59.94 or 60 Hz. A small WebM capability extension runs in the YouTube TV document. A local capability check loads the decoder library. The GPU and per-video buffers open only for a confirmed VP9 PQ selection. Ordinary SDR uses Cobalt's codec.
+Use the Shield’s 3840×2160 display mode at 59.94 or 60 Hz with HDR10 support. Set TizenTube’s maximum resolution to Auto or 2160p.
 
-After a confirmed picture, supported playback settings display **HDR** beside Quality. In a recognized Quality list, only an explicitly checked row can gain this label. Existing HDR labels are preserved. An offered resolution or a video title alone cannot confirm HDR. The **HDR / SDR** preference controls the next decoder selection. It does not interrupt the current audio clock.
+- **HDR** allows a real 10-bit VP9 Profile 2 BT.2020 PQ video and matching audio. Recordings, supported live streams and Shorts use the highest compatible original HDR resolution up to 2160p60. A 1440p upload plays at 1440p. The decoder keeps the source cadence.
+- **SDR** leaves playback with Cobalt. The preference takes effect at the next selection. The stock app is independent.
+- **Quality** can show HDR after the decoder queues a picture. A title or a resolution alone cannot turn the label on. Check the TV’s HDR indicator to confirm the final display mode.
 
-YouTube still decides which tracks to offer. Select 2160p60 when available. The adaptive player can start lower or change resolution. The fork cannot force YouTube to offer a particular track. See [direct playback](tizen-build/direct/README.md) for limitations and protocol tests. Run `node --test qualityTabs.test.cjs direct/tests/webm.test.cjs` inside `tizen-build` for the menu and capability checks.
+The hook checks the active video for HDR signals. Titles are hints. If a video only has SDR tracks, is encrypted, or lacks a compatible track pair, stock playback continues. See [direct playback](tizen-build/direct/README.md) for supported streams, fallback and tests.
 
 ## Build locally
 
-- Use the Mac Android SDK, Android Studio JBR, build-tools 36.0.0, platform 36, NDK 27.1.12297006 and a private Android debug keystore in the standard location. Keep that key for upgrades.
-- Run `./build-player.sh` in this folder. The companion uses the pinned GPLv3 HDRTube revision and patch. The script uses a Python 3 virtual environment, Meson and Ninja to build the ARM64 decoder from FFmpeg n9.1, dav1d 1.5.5 and the included patches. It builds the presenter for both ARM targets. The 32-bit decoder and helper come from a checksum-pinned upstream APK. If that asset changes, review the new release before changing the pin.
-- For the Android host, place Apktool 3.0.3 at `tizen-build/apktool.jar` and run `python3 tizen-build/refresh.py`. The tool verifies the official ARM release, applies the Java hook, and builds a separate signed APK in a review directory. The Java stub files serve only as compile-time declarations. The unmodified original app can stay installed.
-- Install both outputs using `adb install --no-incremental -r` on the target device. Open TizenTube HDR. Leave the maximum resolution on Auto or 2160p. The standalone app has a separate adaptive playback policy.
+The Mac build uses Android Studio JBR, SDK platform 36, build-tools 36.0.0, NDK 27.1.12297006 and the existing Android debug keystore. Keep that key private and use it for future upgrades. Place Apktool 3.0.3 at `tizen-build/apktool.jar`. Run these commands from `shield-hdr`.
+
+```sh
+./build-player.sh
+python3 tizen-build/refresh.py
+```
+
+The first step prepares the pinned HDRTube source with `player.patch`, builds the native decoder and compiles Kotlin. The second checks the upstream ARM64 release, merges the decoder, verifies the signed APK and prints the output path. Install only that file with `adb install --no-incremental -r PATH_TO_TizenTube-HDR.apk`.
+
+For an already patched checkout use `./build-local.sh --player PATH` followed by `python3 tizen-build/refresh.py --player PATH`. With the Gradle, Meson, Ninja and native source caches populated, add `--offline` to the build step and `--offline PREVIOUS_REVIEW_DIRECTORY` to the refresh step.
 
 ## Updates
 
-Re-run the host refresh tool for new Cobalt releases. It checks the APK signer, release checksum and required methods and stops if they change. It never installs automatically. Test playback after upgrading because YouTube can also change its web player. The companion can be upgraded independently. Running `./build-player.sh` again recognizes earlier companion patches in the local Cobalt branch history and checks for conflicting local edits before upgrading. See [the upstream checker](updates/README.md) for Arc metadata changes and HDRTube revisions.
+Run `python3 updates/check.py` to compare the [upstream sources](updates/README.md). A refresh checks the release digest, APK signer and media bridge layout. A new Cobalt version requires a reviewed pin. The build keeps the decoder code separate from upstream changes and leaves the installed app alone. Test playback after each upgrade since YouTube also changes its web player.
 
 ## Playback and limits
 
@@ -29,13 +39,27 @@ The signed host uses [the single-player controller](tizen-build/direct/single/Sh
 
 ## Single-player offline measurements
 
-A Shield TV Pro running Cobalt with local 4K VP9 profile 2 WebM and an Opus track submitted every picture in three runs. The private test display used a simulated PCM output clock because HDMI was asleep. The decoder had already prepared its shaders. Play to first ready picture took 522, 472 and 357 ms. The three clips ran at 60, 59.94 and 60 fps. Each missed two startup deadlines. The strict whole-run check failed, even though every GPU deadline after the first 96 pictures was met in this set. These runs exclude YouTube loading, HDMI negotiation, actual speaker output and the TV's tone mapping.
+On a Shield TV Pro at 3840×2160 and 59.94 Hz, an isolated Cobalt test played repeating VP9 Profile 2 WebM clips with a silent AAC track on the normal video surface. Android reported BT.2100 PQ. The CPU could prepare up to twelve pictures while the GPU submission queue held at most two reconstructions. Background Android TV channel updates remained enabled.
+
+| Local source | Time from first picture | Displayed fps | Missed refreshes | Longest interval |
+|---|---:|---:|---:|---:|
+| 4K mixed 60 and 59.94 fps, 20-second loop | 740.11 s | 59.932 | 6 | 50.11 ms |
+| 4K at 59.94 fps, including a channel refresh | 341.99 s | 59.937 | 1 | 33.55 ms |
+| Same 59.94 fps clip, another refresh and experimental menu timing | 437.89 s | 59.915 | 11 | 50.13 ms |
+| 4K at 60 fps, first motion pattern | 36.50 s | 59.858 | 3 | 67 ms |
+| 4K at 60 fps, second motion pattern | 37.62 s | 59.860 | 3 | 33 ms |
+
+The mixed run displayed 44,357 pictures. Four missed refreshes occurred in the first second and two later. The final 595.2 seconds had no missed refreshes. Android deferred the channel update until after the mixed run. The two separate 59.94 fps runs included a channel update, with one and nine misses respectively during the background work. The decoder reported zero skips in all three long runs. A visible Cobalt menu adds display composition work and can still reduce the sustained rate.
+
+An isolated page also played local 720×1280, 1080×1920 and 2160×3840 portrait clips through the format checks used for Shorts. All three reached PQ and held 59.94 fps after the first second. The 2160×3840 clip exercised the fallback when the browser rejected the original size query. The real Shorts feed and transitions between videos still need an online test.
+
+These figures use overlapping SurfaceFlinger samples from a warmed decoder. They exclude the optional black PQ buffer and stop at the end of playback. A source at exactly 60 fps supplies about one more frame than a 59.94 Hz screen can show every 16.7 seconds. Display cadence and source frame drops are separate measurements. Live YouTube selection, network delays, audible sync, HDMI negotiation and panel tone mapping require separate checks.
 
 ## Verify the packaged decoder
 
-After building the companion, run `./tegra/build.sh player /path/to/out` for the CPU reference, translator and SPIR-V files. Copy the two executables, all SPIR-V files and a short 10-bit VP9 IVF clip to a temporary working directory on the Shield. Run `./ref sample.ivf --crc` and `./translator sample.ivf --crc` there. Compare every `frame` line across all three visible planes. Run without `--crc` for throughput. The default offscreen benchmark uses a compute color conversion. Set `TR_FRAGMENT=1` when testing the player's final RGB10 fragment stage. The Android player uses the fragment shader in `pq.frag`. The shader preserves quarter-pixel chroma interpolation, uses the BT.2020 non-constant-luminance matrix and rounds RGB10 channels to the nearest code, with ties to even. The calculation stays in the original PQ domain. Run `python3 tegra/ncl_test.py` to check the matrix and rounding against rational arithmetic. The optional `TR_TRACE=1` per-frame timings can be analyzed with `tegra/budget.py`. The JNI smoke test in `TegraVp9.java` also exercises flush, output lifetime and reopen.
+After building the decoder, run `./tegra/build.sh player /path/to/out` for the CPU reference, translator and SPIR-V files. Copy the two executables, all SPIR-V files and a short 10-bit VP9 IVF clip to a temporary working directory on the Shield. Run `./ref sample.ivf --crc` and `./translator sample.ivf --crc` there. Compare every `frame` line across all three visible planes. Run without `--crc` for throughput. The default offscreen benchmark uses a compute color conversion. Set `TR_FRAGMENT=1` when testing the player's final RGB10 fragment stage. The Android player uses the fragment shader in `pq.frag`. The shader preserves quarter-pixel chroma interpolation, uses the BT.2020 non-constant-luminance matrix and rounds RGB10 channels to the nearest code, with ties to even. The calculation stays in the original PQ domain. Run `python3 tegra/ncl_test.py` to check the matrix and rounding against rational arithmetic. The optional `TR_TRACE=1` per-frame timings can be analyzed with `tegra/budget.py`. The JNI smoke test in `TegraVp9.java` also exercises flush, output lifetime and reopen.
 
-For actual playback use `adb logcat -s ShieldHDR:I HDRTube:W` to check source, drift, buffer, dropped frames and surface submissions. Use `dumpsys SurfaceFlinger` for the visible source crop, dataspace and active color mode. Find the exact video layer name using `dumpsys SurfaceFlinger --list`. Measure the second timestamp column of `dumpsys SurfaceFlinger --latency "layer name"`, excluding zero, pending and repeated samples. Check the TV's HDR indicator separately.
+During playback use `adb logcat -s ShieldHDR:I` to check PQ startup and the counts of queued, skipped and missed pictures. Use `dumpsys SurfaceFlinger` for the visible source crop, dataspace and active color mode. Find the exact video layer name using `dumpsys SurfaceFlinger --list`. Measure the second timestamp column of `dumpsys SurfaceFlinger --latency "layer name"`, excluding zero, pending and repeated samples. Check the TV's HDR indicator separately.
 
 On the Shield TV Pro, all 424 visible YUV frame checksums across two 4K recordings, one 1440p live capture and two synthetic stress clips matched the CPU reference. The PQ shader matched a separate RGB reference across all 2,963,865,600 pixels in those frames and 18 synthetic 4K test patterns, including near-ties, neutrals and saturated colors. These checks sample the image before TV processing.
 

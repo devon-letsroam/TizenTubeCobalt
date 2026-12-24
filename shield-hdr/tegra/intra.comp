@@ -16,7 +16,6 @@ layout(push_constant) uniform Params {
 // One unfiltered boundary per transform. Relative to the corner at 32,
 // positive indices run to the right and negative indices run down.
 shared int edge[65];
-shared int dc;
 
 int avg2(int a, int b) {
     return (edge[a] + edge[b] + 1) >> 1;
@@ -49,7 +48,6 @@ int predict(int mode, int x, int y, int n, int topLen) {
     switch (mode) {
     case 0: return edge[33 + x];
     case 1: return edge[31 - y];
-    case 2: return dc;
     case 3: {
         int i = x + y;
         // The last diagonal of a 4x4 uses the final sample without filtering.
@@ -69,13 +67,29 @@ int predict(int mode, int x, int y, int n, int topLen) {
     }
 }
 
+void storePoint(int i,ivec2 at,int value,int delta) {
+    if ((delta & (1 << 29)) != 0) {
+        value += (delta & 4095) - 2048;
+    } else if ((delta & (1 << 30)) != 0) {
+        int word = int(data[(delta & 0xffffff) + (i >> 2)]);
+        value += bitfieldExtract(word, (i & 3) * 8, 8);
+    } else if (delta != 0) {
+        uint pair = data[delta + (i >> 1)];
+        value += int((pair >> ((i & 1) * 16)) & 65535u) - 2048;
+    }
+    imageStore(dstFrame, at, uvec4(uint(clamp(value, 0, 1023))));
+}
+
 void main() {
     int cmd = int(gl_WorkGroupID.x);
     if (cmd >= count) return;
-    uvec4 rec=records[first/4+cmd];
-    ivec2 origin=ivec2(rec.xy);
-    int flags=int(rec.z);
-    int delta=int(rec.w);
+    // Two jobs share a std140 slot. A wave can start on either half.
+    int ijob=first/2+cmd;
+    uvec4 jobs=records[ijob/2];
+    uvec2 rec=(ijob&1)==0?jobs.xy:jobs.zw;
+    ivec2 origin=ivec2(rec.x&1023u,(rec.x>>10)&2047u)*4;
+    int flags=int(rec.x>>21);
+    int delta=int(rec.y);
     int mode = flags & 15;
     int n = 4 << ((flags >> 4) & 3);
 
@@ -92,37 +106,58 @@ void main() {
     // True motion collapses to a single edge when the other is missing.
     if (mode == 9 && !(top && left)) mode = top ? 0 : 1;
 
+    origin.x+=8;
     int lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
 
-    // At most 32 pairs of samples contribute to DC. Reduce them in
-    // one warp while preserving the rounded integer average.
-    if (mode == 2) {
-        if (lane < 32) {
+    // DC and one-edge modes have a single predictor per column,
+    // row or transform. Each warp reads its own edge and needs no
+    // shared staging or workgroup synchronization.
+    if (mode<=2) {
+        if (n==4 && lane>=32) return;
+        int k=int(gl_SubgroupInvocationID);
+        int bits=2+((flags>>4)&3);
+        int px=lane&(n-1);
+        int predictor=0;
+        if (mode==2) {
             int sum=0;
-            if (lane<n) {
-                if(top) sum+=int(imageLoad(dstFrame,origin+ivec2(min(lane,leftInPlane.x-1),-1)).r);
-                if(left)sum+=int(imageLoad(dstFrame,origin+ivec2(-1,min(lane,leftInPlane.y-1))).r);
+            if (k<n) {
+                if (top) sum+=int(imageLoad(dstFrame,origin+ivec2(min(k,leftInPlane.x-1),-1)).r);
+                if (left) sum+=int(imageLoad(dstFrame,origin+ivec2(-1,min(k,leftInPlane.y-1))).r);
             }
             sum+=subgroupShuffleXor(sum,16);
             sum+=subgroupShuffleXor(sum,8);
             sum+=subgroupShuffleXor(sum,4);
             sum+=subgroupShuffleXor(sum,2);
             sum+=subgroupShuffleXor(sum,1);
-            int shift=2+((flags>>4)&3)+int(top&&left);
-            if(lane==0)dc=top||left?(sum+(1<<(shift-1)))>>shift:512;
+            int shift=bits+int(top&&left);
+            predictor=top||left?(sum+(1<<(shift-1)))>>shift:512;
+        } else if (mode==0) {
+            int sampleCode=511;
+            if (k<n && top) sampleCode=int(imageLoad(dstFrame,origin+ivec2(min(k,leftInPlane.x-1),-1)).r);
+            predictor=subgroupShuffle(sampleCode,px);
+        } else {
+            int sampleCode=513;
+            if (k<n && left) sampleCode=int(imageLoad(dstFrame,origin+ivec2(-1,min(k,leftInPlane.y-1))).r);
+            predictor=sampleCode;
         }
-    } else {
-        if (lane <= topLen && mode != 1 && mode != 8) {
-            ivec2 p = origin + ivec2(min(lane-1, leftInPlane.x - 1), -1);
-            bool corner = lane==0;
-            int defval=corner && top ? 513:511;
-            bool valid=top && (!corner || (left && ((mode>=4 && mode<=6) || mode==9)));
-            edge[32+lane] = valid ? int(imageLoad(dstFrame, p).r) : defval;
+        for (int i=lane;i<max(32,n*n);i+=64) {
+            int y=i>>bits;
+            int value=mode==1?subgroupShuffle(predictor,y):predictor;
+            if (px<leftInPlane.x && y<min(n,leftInPlane.y))
+                storePoint(i,origin+ivec2(px,y),value,delta);
         }
-        if (lane < n && mode != 0 && mode != 3 && mode != 7) {
-            ivec2 p = origin + ivec2(-1, min(lane, leftInPlane.y - 1));
-            edge[31-lane] = left ? int(imageLoad(dstFrame, p).r) : 513;
-        }
+        return;
+    }
+    if (lane <= topLen && mode != 1 && mode != 8) {
+        ivec2 p = origin + ivec2(min(lane-1, leftInPlane.x - 1), -1);
+        bool corner = lane==0;
+        int defval=corner && top ? 513:511;
+        bool valid=top && (!corner || (left && ((mode>=4 && mode<=6) || mode==9)));
+        edge[32+lane] = valid ? int(imageLoad(dstFrame, p).r) : defval;
+    }
+    if (lane < n && mode != 0 && mode != 3 && mode != 7) {
+        ivec2 p = origin + ivec2(-1, min(lane, leftInPlane.y - 1));
+        edge[31-lane] = left ? int(imageLoad(dstFrame, p).r) : 513;
     }
     barrier();
     for (int i = lane; i < n * n; i += 64) {
@@ -130,10 +165,6 @@ void main() {
         int y = i >> (2 + ((flags >> 4) & 3));
         if (x >= leftInPlane.x || y >= leftInPlane.y) continue;
         int value = predict(mode, x, y, n, topLen);
-        if (delta != 0) {
-            uint pair = data[delta + (i >> 1)];
-            value += int((pair >> ((i & 1) * 16)) & 65535u) - 2048;
-        }
-        imageStore(dstFrame, origin + ivec2(x, y), uvec4(uint(clamp(value, 0, 1023))));
+        storePoint(i,origin+ivec2(x,y),value,delta);
     }
 }

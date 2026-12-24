@@ -27,7 +27,7 @@ public:
                   float fps, const float* md, bool testReadback = false);
     // After the selected decoder ring slot's fence has completed, call begin()
     // on its recording command buffer. Render to view() in COLOR_ATTACHMENT_OPTIMAL.
-    VkResult begin(VkCommandBuffer cmd, uint32_t slot);
+    VkResult begin(VkCommandBuffer cmd, uint32_t slot, uint64_t timeoutNs=100000000ull);
     VkImageView view() const { return images[index].view; }
     // Call after the render pass. The optional copy is for verification only.
     void end(VkCommandBuffer cmd, VkBuffer testCopy = VK_NULL_HANDLE);
@@ -54,7 +54,7 @@ private:
     VkSwapchainKHR chain{};
     VkExtent2D extent{};
     uint32_t index{}, activeSlot{}, presentId{};
-    bool acquired{}, retained{}, needsAcquireWait{};
+    bool acquired{}, retained{};
     std::vector<Image> images;
     std::vector<VkSemaphore> available;
     VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

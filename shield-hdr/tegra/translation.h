@@ -13,6 +13,7 @@ typedef struct TrTile {
     uint32_t *depth;
     void *batches;
     uint32_t epoch;
+    int visible_height;
     // Per-tile mapped command spans. Any overflow uses the general path.
     uint32_t *next[4], *end[4];
     uint32_t *filters;
@@ -27,6 +28,7 @@ int tr_begin(void *opaque, int width, int height, int tile_cols, int r0, int r1,
              int r2, int refresh, int invisible);
 TrTile *tr_tile(void *opaque, int jobnr);
 void tr_emit(TrTile *tile, int batch, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+int tr_grow_tile(TrTile *tile, int words);
 int tr_finish_tile(TrTile *tile);
 struct AVCodecContext;
 int tr_submit(void *opaque, struct AVCodecContext *decoder, int level, int sharpness);

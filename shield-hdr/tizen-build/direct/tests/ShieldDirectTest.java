@@ -101,6 +101,34 @@ public class ShieldDirectTest {
     }
     void idle() { Shadows.shadowOf(Looper.getMainLooper()).idle(); }
 
+    @Test public void directFormatPreservesNativePortraitAndSquareDimensions() throws Exception {
+        assertTrue(direct.start());
+        for (int[] pair : new int[][]{{720,1280},{1080,1920},{1440,2560},{2160,3840},
+                {641,355},{1279,719},{777,1283}}) {
+            int w = pair[0], h = pair[1];
+            assertTrue(callback(2,1,w,0,h));
+            assertTrue(callback(2,1,w,0,w));
+            idle();
+            assertEquals(Arrays.asList("f"+w+"x"+h, "f"+w+"x"+w), received);
+            received.clear();
+        }
+        for (int[] pair : new int[][]{{854,480},{640,360},{426,240},{256,144},{3840,2026},
+                {2560,1350},{1920,1012},{1280,676},{1920,800},{1440,1080},{64,64},{3840,64},
+                {1920,801},{3839,2026},{65,64},{2159,3839}}) {
+            assertTrue(ShieldDirect.supportedSize(pair[0],pair[1]));
+            assertTrue(ShieldDirect.supportedSize(pair[1],pair[0]));
+        }
+        for (int[] pair : new int[][]{{0,720},{-1,1080},{62,2568},{2160,3848},{3840,2162},
+                {2162,2162},{2161,2161},{3841,2160},{1920,63},
+                {Integer.MAX_VALUE,2160},{3840,3840}}) {
+            assertFalse(ShieldDirect.supportedSize(pair[0],pair[1]));
+        }
+        assertTrue(callback(2,1,2160,0,3848));
+        idle();
+        assertEquals(Arrays.asList("error"),received);
+        assertFalse(ShieldDirect.isActive());
+    }
+
     @Test public void callbackRoundTripAndArbitraryOutputIndices() throws Exception {
         assertTrue(direct.start());
         assertTrue(ShieldDirect.isActive());
@@ -212,6 +240,39 @@ public class ShieldDirectTest {
         assertFalse(ShieldDirect.profile2(null,1,1,0));
     }
 
+    @Test public void notifyCurrentHostOnceWhenTheFirstPictureArrivesAndWhenItLeaves() throws Exception {
+        List<Boolean> changes = new ArrayList<>();
+        Runnable old = () -> fail("stale activity");
+        Runnable current = () -> changes.add(ShieldDirect.hasPicture());
+        ShieldDirect.observePictures(old, true);
+        ShieldDirect.observePictures(current, true);
+        ShieldDirect.observePictures(old, false);
+        try {
+            assertTrue(direct.start());
+            callback(2,1,3840,0,2160);
+            callback(3,1,53,0,0);
+            idle();
+            assertTrue(changes.isEmpty());
+            assertTrue(direct.release(53,true));
+            callback(5,1,8,0,0);
+            callback(5,1,9,0,0);
+            idle();
+            assertEquals(Arrays.asList(true),changes);
+            direct.flush();
+            assertEquals(Arrays.asList(true,false),changes);
+            assertTrue(direct.start());
+            callback(5,1,10,0,0);
+            callback(5,2,11,0,0);
+            idle();
+            assertEquals(Arrays.asList(true,false,true),changes);
+            ShieldDirect.observePictures(current,false);
+            direct.close();
+            idle();
+            assertFalse(ShieldDirect.hasPicture());
+            assertEquals(3,changes.size());
+        } finally { ShieldDirect.observePictures(current, false); }
+    }
+
     @Test public void pictureOnlyAfterSuccessfulDisplayAndClearedOnFlushOrFailure() throws Exception {
         bridge.mFrameRendererListener = null;
         assertTrue(direct.start());
@@ -301,12 +362,12 @@ public class ShieldDirectTest {
         assertNull(direct.input(0));
     }
 
-    @Test public void ninthOutstandingOutputReportsOneError() throws Exception {
+    @Test public void thirteenthOutstandingOutputReportsOneError() throws Exception {
         assertTrue(direct.start());
-        for (int i=0;i<10;i++) callback(3,1,i,0,0);
+        for (int i=0;i<14;i++) callback(3,1,i,0,0);
         idle();
-        assertEquals(9,received.size());
-        assertEquals("error",received.get(8));
+        assertEquals(13,received.size());
+        assertEquals("error",received.get(12));
         assertFalse(direct.release(0,true));
     }
 }

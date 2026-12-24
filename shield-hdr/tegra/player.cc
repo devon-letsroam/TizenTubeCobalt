@@ -193,6 +193,17 @@ JNIEXPORT jint ENTRY(nOpenOutput)(JNIEnv* env,jclass,jlong ctx,jobject surface,j
     return ctx ? display(env,get(ctx).gpu.get(),-1,surface,fps,meta,0) : 0;
 }
 
+JNIEXPORT jint ENTRY(nPrimeOutput)(JNIEnv*,jclass,jlong p) {
+    auto *held=reinterpret_cast<Picture *>(p);
+    if (!held) return 0;
+    try {
+        return gpu_prime_output(held->gpu.get());
+    } catch(const std::exception& e) {
+        LOG(ERROR,"Tegra PQ clear %s",e.what());
+        return 0;
+    }
+}
+
 JNIEXPORT jint ENTRY(nStage)(JNIEnv* env,jclass,jlong p,jobject surface,jfloat fps,jfloatArray meta) {
     auto *held=reinterpret_cast<Picture *>(p);
     return held ? display(env,held->gpu.get(),held->index,surface,fps,meta,0,true) : 0;

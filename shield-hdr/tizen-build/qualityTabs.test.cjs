@@ -45,7 +45,7 @@ function host() {
   install();
   const sync = (...args) => window.__shieldRange.sync(...args);
   const send = (...args) => owner.resolveCommand(...args);
-  return { window, owner, install, sync, send, advance:()=>time+=1250,
+  return { window, owner, install, sync, send, advance:(ms=1250)=>time+=ms,
     get rows(){return rows}, get last(){return last},get focus(){return focus},get back(){return back},
     key(key){
       if(key==='Back')return send({signalAction:{signal:'POPUP_BACK'}});
@@ -373,4 +373,88 @@ test('native HDR labels only the active picture and a checked quality without ch
   picked.title={simpleText:'1440p60 HDR'};
   h.sync(true,true,false,true);h.send(cmd);
   assert.equal(h.rows[2],original.items[2]);
+});
+
+
+const toast = () => ({openPopupAction:{popupType:'TOAST',popup:{
+  overlayToastRenderer:{title:{simpleText:'SponsorBlock'}}
+}}});
+function hdrWatch() {
+  const h=host();
+  h.window.location={href:'https://www.youtube.com/tv#/watch?v=abcdefghijk'};
+  h.sync(true,true,false,true,'','abcdefghijk');
+  return h;
+}
+
+test('automatic toasts reveal native HDR controls without consuming or changing the command',()=>{
+  const h=hdrWatch(), visible=h.window.__shieldRange.popupVisible, cmd=toast();
+  assert.equal(visible(),false);
+  assert.equal(h.send(cmd,17,'untouched'),712);
+  assert.equal(h.last.cmd,cmd);assert.equal(h.last.context,17);assert.equal(h.last.extra,'untouched');
+  assert.equal(visible(),true);
+  h.advance(2000);
+  h.sync(true,true,false,true,'','abcdefghijk');
+  assert.equal(visible(),true);
+  h.send(toast());
+  h.advance(2499);assert.equal(visible(),true);
+  h.advance(1);assert.equal(visible(),false);
+});
+
+test('modal hold ends on native Back or timeout without dismissing an independent toast',()=>{
+  const h=hdrWatch(), visible=h.window.__shieldRange.popupVisible, cmd=menu();
+  cmd.openPopupAction.popupType='MODAL';
+  h.send(cmd);assert.equal(visible(),true);
+  h.key('Back');assert.equal(visible(),false);
+  h.send(cmd);h.advance(700);assert.equal(visible(),false);
+  h.send(toast());h.send(cmd);h.key('Back');assert.equal(visible(),true);
+  h.advance(2500);assert.equal(visible(),false);
+});
+
+test('popup holds cannot cross navigation, a detached resolver, or a change to ordinary playback',()=>{
+  const h=hdrWatch(), api=h.window.__shieldRange;
+  h.send(toast());assert.equal(api.popupVisible(),true);
+  h.window.location.href='https://www.youtube.com/tv#/watch?v=lmnopqrstuv';
+  assert.equal(api.popupVisible(),false);
+  h.window.location.href='https://www.youtube.com/tv#/watch?v=abcdefghijk';
+  assert.equal(api.popupVisible(),false);
+  for(const flags of [[true,false,true],[true,null,true],[true,true,false],[false,true,true]]){
+    h.send(toast());assert.equal(api.popupVisible(),true);
+    h.sync(flags[0],flags[1],false,flags[2],'','abcdefghijk');
+    assert.equal(api.popupVisible(),false);
+    h.send(toast());
+    h.sync(true,true,false,true,'','abcdefghijk');
+    assert.equal(api.popupVisible(),false);
+  }
+  h.send(toast());
+  h.window.location.href='https://www.youtube.com/tv#/watch?v=lmnopqrstuv';
+  h.sync(true,true,false,true,'','lmnopqrstuv');
+  assert.equal(api.popupVisible(),false);
+  h.send(toast());assert.equal(api.popupVisible(),true);
+  api.detach();assert.equal(api.popupVisible(),false);
+});
+
+test('unknown popups and unavailable watch context create no hold',()=>{
+  const h=hdrWatch(), api=h.window.__shieldRange;
+  for (const cmd of [{}, {openPopupAction:{popupType:'TOAST'}},
+      {openPopupAction:{popupType:'UNKNOWN',popup:{overlayToastRenderer:{}}}}]) {
+    h.send(cmd);assert.equal(h.last.cmd,cmd);assert.equal(api.popupVisible(),false);
+  }
+  h.send(toast());delete h.window.location;
+  assert.equal(api.popupVisible(),false);
+  const other=host();other.sync(true,true,false,true);other.send(toast());
+  assert.equal(other.window.__shieldRange.popupVisible(),false);
+});
+
+test('Navigation restores the original stock command even when a decorated popup was cached',()=>{
+  for(const original of [menu(),playback()]) {
+    const h=hdrWatch();
+    h.send(original);
+    const cached=h.last.cmd;
+    assert.notEqual(cached,original);
+    h.window.location.href='https://www.youtube.com/tv#/shorts/lmnopqrstuv';
+    h.send(cached);
+    assert.equal(h.last.cmd,original);
+    assert.equal(h.last.cmd.correlationId,original.correlationId);
+    assert.equal(h.window.__shieldRange.popupVisible(),false);
+  }
 });
